@@ -21,6 +21,35 @@
     onExitNotesScope,
   }: Props = $props();
 
+  type NoteKindFilter = 'all' | 'ink' | 'note' | 'highlight' | 'snip' | 'bookmark';
+  let kindFilter = $state<NoteKindFilter>('all');
+
+  const kindCounts = $derived.by(() => {
+    const c: Record<NoteKindFilter, number> = {
+      all: hits.length,
+      ink: 0,
+      note: 0,
+      highlight: 0,
+      snip: 0,
+      bookmark: 0,
+    };
+    for (const h of hits) {
+      const k = h.annotation.kind as NoteKindFilter;
+      if (k in c) c[k]++;
+    }
+    return c;
+  });
+
+  const filteredHits = $derived(
+    kindFilter === 'all' ? hits : hits.filter((h) => h.annotation.kind === kindFilter)
+  );
+
+  $effect(() => {
+    if (kindFilter !== 'all' && kindCounts[kindFilter] === 0) {
+      kindFilter = 'all';
+    }
+  });
+
   function kindLabel(kind: string): string {
     if (kind === 'bookmark') return tr(lang, 'kindBookmark');
     if (kind === 'note') return tr(lang, 'kindNote');
@@ -34,7 +63,9 @@
   <div class="nr-head">
     <div class="nr-head-top">
       <strong>
-        {lang === 'en' ? `Notes & Highlights (${hits.length})` : `Note ed Evidenziazioni (${hits.length})`}
+        {lang === 'en'
+          ? `Notes & Highlights (${filteredHits.length})`
+          : `Note ed Evidenziazioni (${filteredHits.length})`}
       </strong>
       <button type="button" class="nr-back" onclick={onExitNotesScope}>
         {tr(lang, 'filterAll')}
@@ -49,19 +80,81 @@
           ? 'Recent personal notes, highlights & bookmarks · type above to filter'
           : 'Note, evidenziazioni e segnalibri recenti · scrivi in alto per filtrare'}
     </span>
+    {#if hits.length > 0}
+      <div class="nr-pills">
+        <button
+          type="button"
+          class="nr-pill"
+          class:active={kindFilter === 'all'}
+          onclick={() => (kindFilter = 'all')}
+        >
+          {lang === 'en' ? 'All' : 'Tutte'} ({kindCounts.all})
+        </button>
+        {#if kindCounts.ink > 0}
+          <button
+            type="button"
+            class="nr-pill"
+            class:active={kindFilter === 'ink'}
+            onclick={() => (kindFilter = 'ink')}
+          >
+            {tr(lang, 'kindInk')} ({kindCounts.ink})
+          </button>
+        {/if}
+        {#if kindCounts.note > 0}
+          <button
+            type="button"
+            class="nr-pill"
+            class:active={kindFilter === 'note'}
+            onclick={() => (kindFilter = 'note')}
+          >
+            {tr(lang, 'kindNote')} ({kindCounts.note})
+          </button>
+        {/if}
+        {#if kindCounts.highlight > 0}
+          <button
+            type="button"
+            class="nr-pill"
+            class:active={kindFilter === 'highlight'}
+            onclick={() => (kindFilter = 'highlight')}
+          >
+            {tr(lang, 'kindHighlight')} ({kindCounts.highlight})
+          </button>
+        {/if}
+        {#if kindCounts.snip > 0}
+          <button
+            type="button"
+            class="nr-pill"
+            class:active={kindFilter === 'snip'}
+            onclick={() => (kindFilter = 'snip')}
+          >
+            {tr(lang, 'kindSnip')} ({kindCounts.snip})
+          </button>
+        {/if}
+        {#if kindCounts.bookmark > 0}
+          <button
+            type="button"
+            class="nr-pill"
+            class:active={kindFilter === 'bookmark'}
+            onclick={() => (kindFilter = 'bookmark')}
+          >
+            {tr(lang, 'kindBookmark')} ({kindCounts.bookmark})
+          </button>
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <div class="nr-list">
     {#if loading}
       <div class="nr-empty">{lang === 'en' ? 'Searching notes…' : 'Ricerca nelle note…'}</div>
-    {:else if hits.length === 0}
+    {:else if filteredHits.length === 0}
       <div class="nr-empty">
         {lang === 'en'
           ? 'No matching notes or highlights.'
           : 'Nessuna nota o evidenziazione corrispondente.'}
       </div>
     {:else}
-      {#each hits as hit (hit.annotation.id)}
+      {#each filteredHits as hit (hit.annotation.id)}
         <button type="button" class="nr-card" onclick={() => onOpenHit(hit)}>
           <div class="nr-card-top">
             <span class="nr-doc">{hit.doc_title || `Doc #${hit.document_id ?? '?'}`}</span>
@@ -142,6 +235,27 @@
   .nr-hint {
     font-size: 11px;
     color: var(--text-muted);
+  }
+  .nr-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 3px;
+  }
+  .nr-pill {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .nr-pill.active {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
   }
   .nr-list {
     flex: 1;

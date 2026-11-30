@@ -464,7 +464,7 @@
             type="button"
             class="batch-btn ok"
             disabled={batchBusy}
-            title="Segna selezionati come verificati ✓"
+            title={lang === 'en' ? 'Mark selected as verified ✓' : 'Segna selezionati come verificati ✓'}
             onclick={() => runBatch(() => onBatchSetVerified(selectedDocIds, true))}
           >
             ✓
@@ -473,7 +473,7 @@
             type="button"
             class="batch-btn"
             disabled={batchBusy}
-            title="Rimuovi spunta verificato dai selezionati"
+            title={lang === 'en' ? 'Remove verified check from selected' : 'Rimuovi spunta verificato dai selezionati'}
             onclick={() => runBatch(() => onBatchSetVerified(selectedDocIds, false))}
           >
             ✓✕
@@ -492,7 +492,7 @@
               }
             }}
           >
-            <option value="">+ Collezione…</option>
+            <option value="">{lang === 'en' ? '+ Collection…' : '+ Collezione…'}</option>
             {#each collections as col (col.id)}
               <option value={String(col.id)}>{col.name}</option>
             {/each}
@@ -531,7 +531,7 @@
         <button
           type="button"
           class="batch-clear"
-          title="Deseleziona"
+          title={lang === 'en' ? 'Clear selection' : 'Deseleziona'}
           onclick={() => {
             batchTagMode = 'none';
             onChangeSelectedDocIds?.([]);
@@ -544,11 +544,17 @@
         <form class="batch-tag-form" onsubmit={submitBatchTag}>
           <input
             type="text"
-            placeholder={batchTagMode === 'add' ? 'Tag da aggiungere…' : 'Tag da rimuovere…'}
+            placeholder={batchTagMode === 'add'
+              ? lang === 'en'
+                ? 'Tag to add…'
+                : 'Tag da aggiungere…'
+              : lang === 'en'
+                ? 'Tag to remove…'
+                : 'Tag da rimuovere…'}
             bind:value={batchTagInput}
           />
           <button type="submit" class="batch-btn primary" disabled={batchBusy || !batchTagInput.trim()}>
-            Applica
+            {lang === 'en' ? 'Apply' : 'Applica'}
           </button>
         </form>
       {/if}
@@ -585,8 +591,20 @@
                 type="button"
                 class="star-btn"
                 class:starred={Boolean(doc.is_starred)}
-                title={doc.is_starred ? 'Rimuovi dai preferiti' : 'Aggiungi ai preferiti'}
-                aria-label={doc.is_starred ? 'Rimuovi dai preferiti' : 'Aggiungi ai preferiti'}
+                title={doc.is_starred
+                  ? lang === 'en'
+                    ? 'Remove from starred'
+                    : 'Rimuovi dai preferiti'
+                  : lang === 'en'
+                    ? 'Add to starred'
+                    : 'Aggiungi ai preferiti'}
+                aria-label={doc.is_starred
+                  ? lang === 'en'
+                    ? 'Remove from starred'
+                    : 'Rimuovi dai preferiti'
+                  : lang === 'en'
+                    ? 'Add to starred'
+                    : 'Aggiungi ai preferiti'}
                 onclick={(e) => {
                   e.stopPropagation();
                   onToggleStarred(doc.document_id, !doc.is_starred);
@@ -632,14 +650,16 @@
               {#if doc.msc_primary_status === 'proposed'}
                 <span
                   class="msc-badge proposed"
-                  title="Classificazione MSC2020 proposta tramite k-NN (da confermare)"
+                  title={lang === 'en'
+                    ? 'Proposed MSC2020 classification via k-NN (pending confirmation)'
+                    : 'Classificazione MSC2020 proposta tramite k-NN (da confermare)'}
                 >
                   MSC {doc.msc_primary}?
                 </span>
                 {#if onConfirmMsc}
                   <button
                     class="msc-act ok"
-                    title="Conferma MSC {doc.msc_primary}"
+                    title={lang === 'en' ? `Confirm MSC ${doc.msc_primary}` : `Conferma MSC ${doc.msc_primary}`}
                     onclick={(e) => {
                       e.stopPropagation();
                       onConfirmMsc(doc.document_id, doc.msc_primary);
@@ -651,7 +671,7 @@
                 {#if onRejectMsc}
                   <button
                     class="msc-act no"
-                    title="Rifiuta proposta MSC"
+                    title={lang === 'en' ? 'Reject MSC proposal' : 'Rifiuta proposta MSC'}
                     onclick={(e) => {
                       e.stopPropagation();
                       onRejectMsc(doc.document_id);
@@ -661,19 +681,31 @@
                   </button>
                 {/if}
               {:else}
-                <span class="msc-badge" title="MSC2020 primaria">{doc.msc_primary}</span>
+                <span class="msc-badge" title={lang === 'en' ? 'Primary MSC2020' : 'MSC2020 primaria'}>
+                  {doc.msc_primary}
+                </span>
               {/if}
             {/if}
             {#if !doc.is_available}
-              <span class="offline-badge">Non disponibile</span>
+              <span class="offline-badge">{lang === 'en' ? 'Unavailable' : 'Non disponibile'}</span>
             {:else if doc.index_state === 'encrypted' || doc.index_state === 'corrupt'}
               <span class="err-badge">{doc.index_state}</span>
             {:else if !doc.has_text_layer && (doc.index_state === 'bm25_done' || doc.index_state === 'ready')}
-              <span class="scan-badge" title="File scansionato senza livello di testo (tasto destro → Esegui OCR)">
-                Scansione
+              <span
+                class="scan-badge"
+                title={lang === 'en'
+                  ? 'Scanned file without text layer (right-click → Run OCR)'
+                  : 'File scansionato senza livello di testo (tasto destro → Esegui OCR)'}
+              >
+                {lang === 'en' ? 'Scanned' : 'Scansione'}
               </span>
             {:else if doc.ocr_status === 'done'}
-              <span class="ocr-badge" title="Testo indicizzato via Tesseract OCR">OCR</span>
+              <span
+                class="ocr-badge"
+                title={lang === 'en' ? 'Text indexed via Tesseract OCR' : 'Testo indicizzato via Tesseract OCR'}
+              >
+                OCR
+              </span>
             {/if}
             {#if doc.is_available}
               <button

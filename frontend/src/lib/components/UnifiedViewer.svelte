@@ -19,6 +19,7 @@
     ExtractedSpan,
     FileAnnotation,
     FilePageInfo,
+    FileStatementItem,
     FileViewerInfo,
     InkColor,
     InkStroke,
@@ -42,6 +43,7 @@
     INK_COLORS,
     canonicalRectToViewportRect,
     computeStrokesBoundingRect,
+    extractExactTextUnderStrokes,
     findInkAnnotationsToMerge,
     hitTestStrokesForErase,
     inkStrokeCssColor,
@@ -53,9 +55,12 @@
     viewportToCanonicalPoint,
   } from '../viewerInkUtils';
   import { attachSelectableTextLayer } from '../textLayerSelection';
+  import MathMarkdown from './MathMarkdown.svelte';
   import ViewerAnnotationsPane from './ViewerAnnotationsPane.svelte';
   import ViewerAskPanel from './ViewerAskPanel.svelte';
+  import ViewerInkToolbar from './ViewerInkToolbar.svelte';
   import ViewerSnipPopover from './ViewerSnipPopover.svelte';
+  import ViewerStatementsPane from './ViewerStatementsPane.svelte';
 
   const MAX_CANVAS_PIXELS = 16_777_216; // 16 MP cap prevents 80+ MB Retina BackingStore spikes
   const THUMB_ROW_HEIGHT = 176;
@@ -387,7 +392,7 @@
   let colorMode = $state<PageColorMode>(loadSavedColorMode());
   let showViewPopover = $state(false);
 
-  let sidebarMode = $state<'none' | 'thumbnails' | 'outline' | 'annotations'>('none');
+  let sidebarMode = $state<'none' | 'thumbnails' | 'outline' | 'annotations' | 'statements'>('none');
   let goToInput = $state('1');
   let currentPage = $state(1);
 
@@ -403,8 +408,21 @@
   let searchingDoc = $state(false);
   let findInputEl: HTMLInputElement | undefined = $state();
 
-  // Annotations (non-destructive highlights, bookmarks, notes)
+  // Annotations (non-destructive highlights, bookmarks, notes) & detected statements
   let annotations = $state.raw<FileAnnotation[]>([]);
+  let statements = $state.raw<FileStatementItem[]>([]);
+  let statementsLoading = $state(false);
+  let hideAnnotations = $state(false);
+  let draggingPin = $state<{
+    ann: FileAnnotation;
+    pageOrd: number;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    canonicalX: number;
+    canonicalY: number;
+    moved: boolean;
+  } | null>(null);
   let selectionPopover = $state<{
     pageOrd: number;
     text: string;
@@ -435,8 +453,8 @@
     y: number;
   } | null>(null);
 
-  // Handwritten Ink Notes tool (⇧⌘D): pen / highlighter / stroke-eraser with spatial auto-grouping
-  type InkTool = 'pen' | 'highlighter' | 'eraser';
+  // Handwritten Ink Notes & Pinned Keyboard Notes tool (⇧⌘D)
+  type InkTool = 'pen' | 'highlighter' | 'text' | 'eraser';
   type InkSize = 'thin' | 'medium' | 'thick';
   type InkHistoryAction = {
     kind: 'draw';
@@ -450,6 +468,19 @@
   let inkColor = $state<InkColor>('ink');
   let inkSize = $state<InkSize>('medium');
   let inkTouchScrolls = $state(true);
+  let textNotePopover = $state<{
+    mode: 'create' | 'view' | 'edit';
+    annotationId?: number;
+    pageOrd: number;
+    canonicalX: number;
+    canonicalY: number;
+    x: number;
+    y: number;
+    draft: string;
+    color: InkColor;
+    contextText?: string;
+    saving?: boolean;
+  } | null>(null);
   let pendingInkByPage = $state<Record<number, InkStroke[]>>({});
   let activeInkStroke = $state<{
     pageOrd: number;
@@ -1139,7 +1170,9 @@
       await refreshAnnotations(fileId);
       onAnnotationsChanged?.();
     } catch (e) {
-      onStatusMessage?.(`Errore segnalibro: ${String(e)}`);
+      onStatusMessage?.(
+        lang === 'en' ? `Bookmark error: ${String(e)}` : `Errore segnalibro: ${String(e)}`
+      );
     }
   }
 
@@ -1224,7 +1257,11 @@
         sidebarMode = 'annotations';
       }
     } catch (e) {
-      onStatusMessage?.(`Errore salvataggio annotazione: ${String(e)}`);
+      onStatusMessage?.(
+        lang === 'en'
+          ? `Failed saving annotation: ${String(e)}`
+          : `Errore salvataggio annotazione: ${String(e)}`
+      );
     }
   }
 
@@ -1363,6 +1400,7 @@
     if (!target) {
       void flushAllPendingInk();
     } else {
+      hideAnnotations = false;
       snipMode = false;
       snipDrag = null;
       snipPopover = null;
@@ -1372,14 +1410,191 @@
   }
 
   function selectInkTool(tool: InkTool) {
-    if (tool === 'eraser') {
+    if (tool === 'eraser' || tool === 'text') {
       void flushAllPendingInk();
-    } else if (tool === 'highlighter' && inkTool !== 'highlighter' && inkColor === 'ink') {
+    }
+    if (tool === 'highlighter' && inkTool !== 'highlighter' && inkColor === 'ink') {
       inkColor = 'yellow';
     } else if (tool === 'pen' && inkTool !== 'pen' && inkColor === 'yellow') {
       inkColor = 'ink';
+    } else if (tool === 'text' && inkTool !== 'text' && inkColor === 'ink') {
+      inkColor = 'blue';
     }
     inkTool = tool;
+  }
+
+  function isPinnedPageNote(ann: FileAnnotation): boolean {
+    return ann.kind === 'note' && !ann.quoted_text.trim() && ann.rects.length === 1;
+  }
+
+  function openPinnedNotePopover(ann: FileAnnotation, anchorEl: HTMLElement) {
+    const shellRect = shellEl?.getBoundingClientRect();
+    const pinRect = anchorEl.getBoundingClientRect();
+    const x = shellRect
+      ? Math.max(12, Math.min(shellRect.width - 304, pinRect.left - shellRect.left + 20))
+      : 28;
+    const y = shellRect
+      ? Math.max(48, Math.min(shellRect.height - 240, pinRect.top - shellRect.top - 8))
+      : 68;
+    const r = ann.rects[0] ?? { x: 0.5, y: 0.5, w: 0.028, h: 0.028 };
+    textNotePopover = {
+      mode: 'view',
+      annotationId: ann.id,
+      pageOrd: ann.page_ord,
+      canonicalX: r.x,
+      canonicalY: r.y,
+      x,
+      y,
+      draft: ann.note_markdown,
+      color: (ann.color as InkColor) || 'blue',
+      contextText: ann.context_text ?? '',
+    };
+  }
+
+  function handlePinPointerDown(ann: FileAnnotation, pageOrd: number, e: PointerEvent) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const btn = e.currentTarget as HTMLElement;
+    try {
+      btn.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events
+    }
+    const r = ann.rects[0] ?? { x: 0.5, y: 0.5, w: 0.028, h: 0.028 };
+    draggingPin = {
+      ann,
+      pageOrd,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      canonicalX: r.x,
+      canonicalY: r.y,
+      moved: false,
+    };
+  }
+
+  function handlePinPointerMove(e: PointerEvent) {
+    if (!draggingPin || draggingPin.pointerId !== e.pointerId) return;
+    const dist = Math.hypot(e.clientX - draggingPin.startClientX, e.clientY - draggingPin.startClientY);
+    if (!draggingPin.moved && dist < 5) return;
+    const btn = e.currentTarget as HTMLElement;
+    const slotEl = btn.closest<HTMLElement>('.page-slot');
+    if (!slotEl) return;
+    const rect = slotEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const vx = Math.max(0.015, Math.min(0.985, (e.clientX - rect.left) / rect.width));
+    const vy = Math.max(0.015, Math.min(0.985, (e.clientY - rect.top) / rect.height));
+    const [cx, cy] = viewportToCanonicalPoint(vx, vy, rotationDeg);
+    draggingPin = {
+      ...draggingPin,
+      canonicalX: cx,
+      canonicalY: cy,
+      moved: true,
+    };
+  }
+
+  async function handlePinPointerUp(e: PointerEvent) {
+    if (!draggingPin || draggingPin.pointerId !== e.pointerId) return;
+    const state = draggingPin;
+    draggingPin = null;
+    const btn = e.currentTarget as HTMLElement;
+    try {
+      btn.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    if (!state.moved) {
+      openPinnedNotePopover(state.ann, btn);
+      return;
+    }
+    const nextRect: NormalizedRect = {
+      x: state.canonicalX,
+      y: state.canonicalY,
+      w: 0.028,
+      h: 0.028,
+    };
+    // Optimistically update pin position locally so there is zero snap-back flicker
+    annotations = annotations.map((a) =>
+      a.id === state.ann.id ? { ...a, rects: [nextRect] } : a
+    );
+    try {
+      await api.updateFileAnnotation(state.ann.id, { rects: [nextRect] });
+      await refreshAnnotations(fileId);
+      onAnnotationsChanged?.();
+    } catch (err) {
+      await refreshAnnotations(fileId);
+      onStatusMessage?.(
+        lang === 'en' ? `Failed moving note: ${String(err)}` : `Errore spostamento nota: ${String(err)}`
+      );
+    }
+  }
+
+  async function handleSaveTextNotePopover() {
+    const pop = textNotePopover;
+    if (!pop || pop.saving || !pop.draft.trim()) return;
+    textNotePopover = { ...pop, saving: true };
+    try {
+      if (pop.mode === 'create') {
+        await api.createFileAnnotation(fileId, {
+          page_ord: pop.pageOrd,
+          kind: 'note',
+          color: pop.color,
+          rects: [
+            {
+              x: Math.max(0, Math.min(0.972, pop.canonicalX)),
+              y: Math.max(0, Math.min(0.972, pop.canonicalY)),
+              w: 0.028,
+              h: 0.028,
+            },
+          ],
+          quoted_text: '',
+          note_markdown: pop.draft.trim(),
+        });
+      } else if (pop.annotationId) {
+        await api.updateFileAnnotation(pop.annotationId, {
+          note_markdown: pop.draft.trim(),
+          color: pop.color,
+        });
+      }
+      textNotePopover = null;
+      await refreshAnnotations(fileId);
+      onAnnotationsChanged?.();
+    } catch (e) {
+      textNotePopover = { ...pop, saving: false };
+      onStatusMessage?.(
+        lang === 'en' ? `Failed saving note: ${String(e)}` : `Errore salvataggio nota: ${String(e)}`
+      );
+    }
+  }
+
+  async function handleDeleteTextNotePopover() {
+    const pop = textNotePopover;
+    if (!pop?.annotationId) return;
+    textNotePopover = null;
+    await handleDeleteAnnotation(pop.annotationId);
+  }
+
+  async function handleCreateSidebarPageNote(
+    pageOrd: number,
+    noteMarkdown: string,
+    color: string
+  ) {
+    try {
+      await api.createFileAnnotation(fileId, {
+        page_ord: pageOrd,
+        kind: 'note',
+        color: color as InkColor,
+        rects: [],
+        quoted_text: '',
+        note_markdown: noteMarkdown,
+      });
+      await refreshAnnotations(fileId);
+      onAnnotationsChanged?.();
+    } catch (e) {
+      onStatusMessage?.(
+        lang === 'en' ? `Failed saving note: ${String(e)}` : `Errore salvataggio nota: ${String(e)}`
+      );
+    }
   }
 
   function scheduleInkFlush(pageOrd: number) {
@@ -1432,12 +1647,25 @@
         if (mergeTargets.length === 0) {
           const preview = renderInkPreviewDataUrl(batch, aspect);
           const dominantColor = batch[batch.length - 1]?.color ?? 'ink';
+          const slotEl =
+            scrollEl?.querySelector<HTMLElement>(`.page-slot[data-page-ord="${pageOrd}"]`) ?? null;
+          const hiStrokes = batch.filter((s) => s.tool === 'highlighter');
+          const exactQuoted =
+            hiStrokes.length > 0
+              ? extractExactTextUnderStrokes(slotEl, hiStrokes, rotationDeg)
+              : '';
+          const exactContext =
+            !exactQuoted && hiStrokes.length === 0
+              ? extractExactTextUnderStrokes(slotEl, batch, rotationDeg)
+              : '';
+
           await api.createFileAnnotation(activeFid, {
             page_ord: pageOrd,
             kind: 'ink',
             color: dominantColor as InkColor,
             rects: [batchRect],
-            quoted_text: '',
+            quoted_text: exactQuoted,
+            context_text: exactContext,
             note_markdown: '',
             image_data_url: preview,
             strokes: batch,
@@ -1470,10 +1698,24 @@
             .filter(Boolean)
             .join('\n\n');
           const preview = renderInkPreviewDataUrl(mergedStrokes, aspect);
+          const slotEl =
+            scrollEl?.querySelector<HTMLElement>(`.page-slot[data-page-ord="${pageOrd}"]`) ?? null;
+          const hiStrokes = mergedStrokes.filter((s) => s.tool === 'highlighter');
+          const domQuoted =
+            hiStrokes.length > 0
+              ? extractExactTextUnderStrokes(slotEl, hiStrokes, rotationDeg)
+              : '';
+          const mergedQuoted =
+            domQuoted ||
+            mergeTargets
+              .map((a) => a.quoted_text.trim())
+              .filter(Boolean)
+              .join(' ');
 
           await api.updateFileAnnotation(primary.id, {
             rects: [mergedRect],
             strokes: mergedStrokes,
+            quoted_text: mergedQuoted || null,
             note_markdown: mergedNotes,
             image_data_url: preview,
           });
@@ -1505,8 +1747,8 @@
 
   function handleInkPointerDown(pageOrd: number, e: PointerEvent) {
     if (!inkMode || !info) return;
-    // Palm rejection: let touch scroll naturally when `inkTouchScrolls` is active
-    if (e.pointerType === 'touch' && inkTouchScrolls) return;
+    // Palm rejection: let touch scroll naturally when `inkTouchScrolls` is active (except click-to-pin Text tool)
+    if (e.pointerType === 'touch' && inkTouchScrolls && inkTool !== 'text') return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
     e.preventDefault();
@@ -1515,6 +1757,27 @@
     const overlay = e.currentTarget as HTMLElement;
     const pt = pointerToCanonical(overlay, e);
     if (!pt) return;
+
+    if (inkTool === 'text') {
+      const shellRect = shellEl?.getBoundingClientRect();
+      const x = shellRect
+        ? Math.max(12, Math.min(shellRect.width - 304, e.clientX - shellRect.left + 12))
+        : 28;
+      const y = shellRect
+        ? Math.max(52, Math.min(shellRect.height - 240, e.clientY - shellRect.top - 12))
+        : 72;
+      textNotePopover = {
+        mode: 'create',
+        pageOrd,
+        canonicalX: pt[0],
+        canonicalY: pt[1],
+        x,
+        y,
+        draft: '',
+        color: inkColor,
+      };
+      return;
+    }
 
     try {
       overlay.setPointerCapture(e.pointerId);
@@ -1808,9 +2071,67 @@
       });
       if (!outPath) return;
       await api.exportAnnotationsMarkdown(fileId, outPath);
-      onStatusMessage?.(`Annotazioni esportate in ${outPath}`);
+      onStatusMessage?.(
+        lang === 'en'
+          ? `Annotations exported to ${outPath}`
+          : `Annotazioni esportate in ${outPath}`
+      );
     } catch (e) {
-      onStatusMessage?.(`Errore esportazione note: ${String(e)}`);
+      onStatusMessage?.(
+        lang === 'en'
+          ? `Failed exporting notes: ${String(e)}`
+          : `Errore esportazione note: ${String(e)}`
+      );
+    }
+  }
+
+  async function handleExportAnnotatedPdf() {
+    if (!info || info.format !== 'pdf') return;
+    try {
+      await flushAllPendingInk();
+      const safeTitle = (info.title || 'documento')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .slice(0, 48);
+      const outPath = await saveFileDialog({
+        defaultPath: `${safeTitle}_annotato.pdf`,
+        filters: [{ name: 'PDF', extensions: ['pdf'] }],
+      });
+      if (!outPath) return;
+      const rep = await api.exportAnnotatedPdf(fileId, outPath);
+      onStatusMessage?.(
+        lang === 'en'
+          ? `Annotated PDF copy saved (${rep.annotations_rendered} annotations across ${rep.pages_annotated} pages)`
+          : `Copia PDF annotata salvata (${rep.annotations_rendered} annotazioni su ${rep.pages_annotated} pagine)`
+      );
+    } catch (e) {
+      onStatusMessage?.(
+        lang === 'en'
+          ? `Annotated PDF export failed: ${String(e)}`
+          : `Errore esportazione copia PDF: ${String(e)}`
+      );
+    }
+  }
+
+  async function handleRetranscribeInk(id: number) {
+    try {
+      const updated = await api.retranscribeInkAnnotation(id);
+      annotations = annotations.map((a) => (a.id === updated.id ? updated : a));
+      onAnnotationsChanged?.();
+      if (updated.ink_transcript?.trim()) {
+        onStatusMessage?.(
+          lang === 'en'
+            ? `OCR updated: “${updated.ink_transcript.trim().slice(0, 80)}”`
+            : `OCR aggiornato: «${updated.ink_transcript.trim().slice(0, 80)}»`
+        );
+      } else {
+        onStatusMessage?.(
+          lang === 'en'
+            ? 'No text recognized by the configured handwriting OCR engine.'
+            : 'Nessun testo riconosciuto dal motore OCR calligrafico configurato.'
+        );
+      }
+    } catch (e) {
+      onStatusMessage?.(`Errore OCR nota: ${String(e)}`);
     }
   }
 
@@ -1830,6 +2151,11 @@
     snipPopover = null;
     void flushAllPendingInk();
     inkMode = false;
+    textNotePopover = null;
+    draggingPin = null;
+    hideAnnotations = false;
+    statements = [];
+    statementsLoading = true;
     activeInkStroke = null;
     activeEraser = null;
     erasedPreviewIds = new Set();
@@ -1865,13 +2191,16 @@
     }
 
     try {
-      const [docInfo, anns] = await Promise.all([
+      const [docInfo, anns, stmts] = await Promise.all([
         api.getViewerDoc(activeFid),
         api.listFileAnnotations(activeFid).catch(() => [] as FileAnnotation[]),
+        api.listFileStatements(activeFid).catch(() => [] as FileStatementItem[]),
       ]);
       if (destroyed || seq !== loadSeq || fileId !== activeFid) return;
       info = docInfo;
       annotations = anns;
+      statements = stmts;
+      statementsLoading = false;
 
       // Restore saved zoom & rotation per file
       if (
@@ -1887,7 +2216,7 @@
       rotationDeg = (((docInfo.rotation_deg ?? 0) % 360) + 360) % 360;
 
       if (!docInfo.is_available) {
-        loadError = 'Cartella sorgente non raggiungibile.';
+        loadError = tr(lang, 'unavailableFolderReason') + '.';
         loading = false;
         return;
       }
@@ -1895,7 +2224,9 @@
       if (docInfo.format === 'pdf') {
         const totalSize = docInfo.byte_size || 0;
         if (totalSize === 0) {
-          throw new Error('Il file PDF risulta vuoto (0 byte).');
+          throw new Error(
+            lang === 'en' ? 'PDF file is empty (0 bytes).' : 'Il file PDF risulta vuoto (0 byte).'
+          );
         }
 
         const pdfjsLib = await loadPdfJs();
@@ -1926,7 +2257,10 @@
             () => destroyed || seq !== loadSeq || fileId !== activeFid,
             (err) => {
               if (!destroyed && seq === loadSeq && !loadError) {
-                loadError = `Errore lettura PDF: ${String(err)}`;
+                loadError =
+                  lang === 'en'
+                    ? `PDF read error: ${String(err)}`
+                    : `Errore lettura PDF: ${String(err)}`;
               }
             }
           );
@@ -2331,7 +2665,9 @@
       return;
     }
     if (e.key === 'Escape') {
-      if (snipPopover) {
+      if (textNotePopover) {
+        textNotePopover = null;
+      } else if (snipPopover) {
         snipPopover = null;
       } else if (snipMode) {
         snipMode = false;
@@ -2474,6 +2810,19 @@
           <span class="mini-count">{annotations.length}</span>
         {/if}
       </button>
+      <button
+        type="button"
+        class="v-icon-btn"
+        class:active={sidebarMode === 'statements'}
+        title={tr(lang, 'statementsTip')}
+        aria-label={tr(lang, 'statementsTip')}
+        onclick={() => (sidebarMode = sidebarMode === 'statements' ? 'none' : 'statements')}
+      >
+        <span style="font-weight: 700; font-size: 13px; line-height: 1;">§</span>
+        {#if statements.length > 0}
+          <span class="mini-count">{statements.length}</span>
+        {/if}
+      </button>
     </div>
 
     <!-- Jump history Back/Forward (progressive disclosure: shown only when history non-empty) -->
@@ -2483,8 +2832,8 @@
           type="button"
           class="v-icon-btn"
           disabled={jumpBackStack.length === 0}
-          title="Salto precedente (Alt+←)"
-          aria-label="Indietro nella cronologia di salto"
+          title={tr(lang, 'jumpBackTip')}
+          aria-label={tr(lang, 'jumpBackTip')}
           onclick={navigateJumpBack}
         >
           ←
@@ -2493,8 +2842,8 @@
           type="button"
           class="v-icon-btn"
           disabled={jumpForwardStack.length === 0}
-          title="Salto successivo (Alt+→)"
-          aria-label="Avanti nella cronologia di salto"
+          title={tr(lang, 'jumpForwardTip')}
+          aria-label={tr(lang, 'jumpForwardTip')}
           onclick={navigateJumpForward}
         >
           →
@@ -2508,16 +2857,22 @@
         class="page-input"
         bind:this={pageInputEl}
         bind:value={goToInput}
-        title="Numero di pagina (Invio per andare)"
-        aria-label="Pagina corrente"
+        title={lang === 'en' ? 'Page number (Enter to jump)' : 'Numero di pagina (Invio per andare)'}
+        aria-label={lang === 'en' ? 'Current page' : 'Pagina corrente'}
       />
       <span class="pg-total">/ {pageCount}</span>
       <button
         type="button"
         class="v-icon-btn"
         class:active={isCurrentPageBookmarked}
-        title={isCurrentPageBookmarked ? 'Rimuovi segnalibro pagina' : 'Aggiungi segnalibro a questa pagina'}
-        aria-label="Segnalibro pagina"
+        title={isCurrentPageBookmarked
+          ? lang === 'en'
+            ? 'Remove page bookmark'
+            : 'Rimuovi segnalibro pagina'
+          : lang === 'en'
+            ? 'Bookmark this page'
+            : 'Aggiungi segnalibro a questa pagina'}
+        aria-label={tr(lang, 'kindBookmark')}
         onclick={handleToggleBookmark}
       >
         <svg
@@ -2542,8 +2897,8 @@
         type="button"
         class="v-icon-btn"
         class:active={zoomMode === 'fit-width'}
-        title="Adatta alla larghezza"
-        aria-label="Adatta alla larghezza"
+        title={tr(lang, 'fitWidthTip')}
+        aria-label={tr(lang, 'fitWidthTip')}
         onclick={() => {
           zoomMode = 'fit-width';
           scheduleReadingStateSave(false);
@@ -2609,7 +2964,7 @@
         <button
           type="button"
           class="v-icon-btn"
-          title="Passaggio precedente"
+          title={lang === 'en' ? 'Previous match' : 'Passaggio precedente'}
           onclick={() => onSelectMatchIndex?.((activeMatchIndex - 1 + matches.length) % matches.length)}
         >
           ◀
@@ -2618,7 +2973,7 @@
         <button
           type="button"
           class="v-icon-btn"
-          title="Passaggio successivo"
+          title={lang === 'en' ? 'Next match' : 'Passaggio successivo'}
           onclick={() => onSelectMatchIndex?.((activeMatchIndex + 1) % matches.length)}
         >
           ▶
@@ -2626,7 +2981,7 @@
       </div>
     {/if}
 
-    <!-- Right-aligned discreet tools: Handwritten Ink (⇧⌘D), Area Snip (⇧⌘S), Find (⌘F), View Options (Color/2-up/Rotate), Ask Doc (if LLM active), External -->
+    <!-- Right-aligned discreet tools: Handwritten Ink (⇧⌘D), Hide/Show Annotations, Area Snip (⇧⌘S), Find (⌘F), View Options (Color/2-up/Rotate), Ask Doc (if LLM active), External -->
     <div class="group right-tools">
       <button
         type="button"
@@ -2641,6 +2996,36 @@
           <path d="m15 5 4 4" />
         </svg>
       </button>
+
+      {#if annotations.length > 0 || hideAnnotations}
+        <button
+          type="button"
+          class="v-icon-btn"
+          class:active={hideAnnotations}
+          title={hideAnnotations ? tr(lang, 'showAnnotationsTip') : tr(lang, 'hideAnnotationsTip')}
+          aria-label={hideAnnotations ? tr(lang, 'showAnnotationsTip') : tr(lang, 'hideAnnotationsTip')}
+          onclick={() => {
+            hideAnnotations = !hideAnnotations;
+            if (hideAnnotations) {
+              textNotePopover = null;
+            }
+          }}
+        >
+          {#if hideAnnotations}
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+              <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
+              <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
+              <line x1="2" x2="22" y1="2" y2="22" />
+            </svg>
+          {:else}
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+          {/if}
+        </button>
+      {/if}
 
       <button
         type="button"
@@ -2759,8 +3144,8 @@
           type="button"
           class="v-icon-btn"
           class:active={askOpen}
-          title="Chiedi a questo documento (LLM)"
-          aria-label="Chiedi a questo documento"
+          title={lang === 'en' ? 'Ask this document (LLM)' : 'Chiedi a questo documento (LLM)'}
+          aria-label={tr(lang, 'askDocumentTitle')}
           onclick={() => {
             if (!askOpen) {
               askInitialScope = 'document';
@@ -2779,8 +3164,8 @@
         <button
           type="button"
           class="v-icon-btn"
-          title="Apri nel lettore PDF/DjVu esterno"
-          aria-label="Apri nel lettore esterno"
+          title={tr(lang, 'openExternalTip')}
+          aria-label={tr(lang, 'openExternalTip')}
           onclick={() => onOpenExternal?.(fileId, currentPage)}
         >
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2794,94 +3179,23 @@
   </div>
 
   {#if inkMode}
-    <div class="ink-toolbar-banner" role="toolbar" aria-label={tr(lang, 'inkModeTip')}>
-      <div class="ink-seg">
-        <button
-          type="button"
-          class:active={inkTool === 'pen'}
-          onclick={() => selectInkTool('pen')}
-        >
-          ✎ {tr(lang, 'inkPenTool')}
-        </button>
-        <button
-          type="button"
-          class:active={inkTool === 'highlighter'}
-          onclick={() => selectInkTool('highlighter')}
-        >
-          🖍 {tr(lang, 'inkHighlighterTool')}
-        </button>
-        <button
-          type="button"
-          class:active={inkTool === 'eraser'}
-          onclick={() => selectInkTool('eraser')}
-        >
-          ⌫ {tr(lang, 'inkEraserTool')}
-        </button>
-      </div>
-
-      {#if inkTool !== 'eraser'}
-        <span class="ink-sep"></span>
-        <div class="ink-colors">
-          {#each INK_COLORS as c}
-            <button
-              type="button"
-              class="ink-dot"
-              class:selected={inkColor === c.id}
-              style="background: {c.hex};"
-              title={lang === 'en' ? c.labelEn : c.labelIt}
-              aria-label={lang === 'en' ? c.labelEn : c.labelIt}
-              onclick={() => (inkColor = c.id)}
-            ></button>
-          {/each}
-        </div>
-      {/if}
-
-      <span class="ink-sep"></span>
-      <div class="ink-seg">
-        <button type="button" class:active={inkSize === 'thin'} onclick={() => (inkSize = 'thin')}>
-          {tr(lang, 'inkThin')}
-        </button>
-        <button type="button" class:active={inkSize === 'medium'} onclick={() => (inkSize = 'medium')}>
-          {tr(lang, 'inkMedium')}
-        </button>
-        <button type="button" class:active={inkSize === 'thick'} onclick={() => (inkSize = 'thick')}>
-          {tr(lang, 'inkThick')}
-        </button>
-      </div>
-
-      <span class="ink-sep"></span>
-      <label class="ink-touch-chk" title={tr(lang, 'inkTouchScrollTip')}>
-        <input type="checkbox" bind:checked={inkTouchScrolls} />
-        <span>{tr(lang, 'inkTouchScrollLabel')}</span>
-      </label>
-
-      <span class="ink-sep"></span>
-      <button
-        type="button"
-        class="ink-mini-btn"
-        disabled={inkUndoStack.length === 0}
-        title={tr(lang, 'inkUndoTip')}
-        onclick={() => void handleInkUndo()}
-      >
-        ↶
-      </button>
-      <button
-        type="button"
-        class="ink-mini-btn"
-        disabled={inkRedoStack.length === 0}
-        title={tr(lang, 'inkRedoTip')}
-        onclick={() => void handleInkRedo()}
-      >
-        ↷
-      </button>
-      <button
-        type="button"
-        class="snip-banner-cancel"
-        onclick={() => toggleInkMode(false)}
-      >
-        {tr(lang, 'close')} (Esc)
-      </button>
-    </div>
+    <ViewerInkToolbar
+      {lang}
+      {inkTool}
+      {inkColor}
+      {inkSize}
+      {inkTouchScrolls}
+      colors={INK_COLORS}
+      canUndo={inkUndoStack.length > 0}
+      canRedo={inkRedoStack.length > 0}
+      onSelectTool={selectInkTool}
+      onSelectColor={(c) => (inkColor = c as InkColor)}
+      onSelectSize={(s) => (inkSize = s)}
+      onToggleTouchScroll={(checked) => (inkTouchScrolls = checked)}
+      onUndo={() => void handleInkUndo()}
+      onRedo={() => void handleInkRedo()}
+      onClose={() => toggleInkMode(false)}
+    />
   {/if}
 
   {#if snipMode}
@@ -3035,37 +3349,141 @@
     </div>
   {/if}
 
+  <!-- Floating Pinned Typed Keyboard Note Popover (Markdown / LaTeX) -->
+  {#if textNotePopover}
+    <div
+      class="pinned-note-popover"
+      style="left: {textNotePopover.x}px; top: {textNotePopover.y}px;"
+      role="dialog"
+      aria-label={tr(lang, 'typedNoteComposerTitle')}
+    >
+      <div class="pnp-head">
+        <strong>
+          {textNotePopover.mode === 'create'
+            ? `${tr(lang, 'typedNoteComposerTitle')} · p. ${textNotePopover.pageOrd}`
+            : `${tr(lang, 'kindNote')} · p. ${textNotePopover.pageOrd}`}
+        </strong>
+        <button
+          type="button"
+          class="pnp-close"
+          title={tr(lang, 'close')}
+          onclick={() => (textNotePopover = null)}
+        >
+          ×
+        </button>
+      </div>
+
+      {#if textNotePopover.mode === 'view'}
+        <div class="pnp-body">
+          <MathMarkdown text={textNotePopover.draft} compact={true} />
+        </div>
+        {#if textNotePopover.contextText?.trim()}
+          <div class="pnp-ctx">
+            {tr(lang, 'inkContextLabel')}: {textNotePopover.contextText.slice(0, 130)}{textNotePopover.contextText.length > 130 ? '…' : ''}
+          </div>
+        {/if}
+        <div class="pnp-foot">
+          <button
+            type="button"
+            class="pnp-btn danger"
+            onclick={() => void handleDeleteTextNotePopover()}
+          >
+            {lang === 'en' ? 'Delete' : 'Elimina'}
+          </button>
+          <button
+            type="button"
+            class="pnp-btn primary"
+            onclick={() => {
+              if (textNotePopover) textNotePopover = { ...textNotePopover, mode: 'edit' };
+            }}
+          >
+            {lang === 'en' ? 'Edit' : 'Modifica'}
+          </button>
+        </div>
+      {:else}
+        <textarea
+          class="pnp-textarea"
+          rows="4"
+          placeholder={tr(lang, 'snipNotePlaceholder')}
+          bind:value={textNotePopover.draft}
+          onkeydown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void handleSaveTextNotePopover();
+            } else if (e.key === 'Escape') {
+              textNotePopover = null;
+            }
+          }}
+        ></textarea>
+        {#if textNotePopover.draft.includes('$') || textNotePopover.draft.includes('\\')}
+          <div class="pnp-live-prev">
+            <MathMarkdown text={textNotePopover.draft} compact={true} />
+          </div>
+        {/if}
+        <div class="pnp-foot">
+          <div class="ink-colors">
+            {#each INK_COLORS as c}
+              <button
+                type="button"
+                class="ink-dot"
+                class:selected={textNotePopover.color === c.id}
+                style="background: {c.hex};"
+                aria-label={lang === 'en' ? c.labelEn : c.labelIt}
+                onclick={() => {
+                  if (textNotePopover) textNotePopover = { ...textNotePopover, color: c.id };
+                }}
+              ></button>
+            {/each}
+          </div>
+          <div class="pnp-btns">
+            <button type="button" class="pnp-btn" onclick={() => (textNotePopover = null)}>
+              {tr(lang, 'cancel')}
+            </button>
+            <button
+              type="button"
+              class="pnp-btn primary"
+              disabled={textNotePopover.saving || !textNotePopover.draft.trim()}
+              onclick={() => void handleSaveTextNotePopover()}
+            >
+              {tr(lang, 'save')}
+            </button>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   <!-- Floating disappearing Selection Popover for non-destructive highlights, notes & Ask -->
   {#if selectionPopover}
     <div
       class="selection-popover"
       style="left: {selectionPopover.x}px; top: {selectionPopover.y}px;"
       role="toolbar"
-      aria-label="Azioni selezione testo"
+      aria-label={lang === 'en' ? 'Text selection actions' : 'Azioni selezione testo'}
     >
       {#if !selectionPopover.addingNote}
         <button
           type="button"
           class="sel-dot dot-yellow"
-          title="Evidenzia giallo"
+          title={lang === 'en' ? 'Highlight yellow' : 'Evidenzia giallo'}
           onclick={() => saveSelectionAnnotation('highlight', 'yellow')}
         ></button>
         <button
           type="button"
           class="sel-dot dot-green"
-          title="Evidenzia verde"
+          title={lang === 'en' ? 'Highlight green' : 'Evidenzia verde'}
           onclick={() => saveSelectionAnnotation('highlight', 'green')}
         ></button>
         <button
           type="button"
           class="sel-dot dot-blue"
-          title="Evidenzia blu"
+          title={lang === 'en' ? 'Highlight blue' : 'Evidenzia blu'}
           onclick={() => saveSelectionAnnotation('highlight', 'blue')}
         ></button>
         <button
           type="button"
           class="sel-dot dot-pink"
-          title="Evidenzia rosa"
+          title={lang === 'en' ? 'Highlight pink' : 'Evidenzia rosa'}
           onclick={() => saveSelectionAnnotation('highlight', 'pink')}
         ></button>
         <span class="sel-sep"></span>
@@ -3076,18 +3494,18 @@
             if (selectionPopover) selectionPopover = { ...selectionPopover, addingNote: true };
           }}
         >
-          Nota
+          {tr(lang, 'kindNote')}
         </button>
         {#if llmProvider !== 'disabled'}
           <button type="button" class="sel-action accent" onclick={openAskWithSelection}>
-            Chiedi
+            {tr(lang, 'askSendBtn')}
           </button>
         {/if}
       {:else}
         <div class="sel-note-box">
           <textarea
             rows="2"
-            placeholder="Nota (Markdown / LaTeX $...$)…"
+            placeholder={lang === 'en' ? 'Note (Markdown / LaTeX $...$)…' : 'Nota (Markdown / LaTeX $...$)…'}
             bind:value={selectionPopover.noteDraft}
           ></textarea>
           <div class="sel-note-actions">
@@ -3096,7 +3514,7 @@
               class="sel-action"
               onclick={() => (selectionPopover = null)}
             >
-              Annulla
+              {tr(lang, 'cancel')}
             </button>
             <button
               type="button"
@@ -3108,7 +3526,7 @@
                   selectionPopover?.noteDraft ?? ''
                 )}
             >
-              Salva nota
+              {lang === 'en' ? 'Save note' : 'Salva nota'}
             </button>
           </div>
         </div>
@@ -3177,7 +3595,10 @@
         {:else if sidebarMode === 'annotations'}
           <ViewerAnnotationsPane
             {lang}
+            {currentPage}
+            format={info.format}
             {annotations}
+            onCreatePageNote={handleCreateSidebarPageNote}
             onJump={(p, rects) =>
               jumpToPage(
                 p,
@@ -3185,8 +3606,22 @@
                 true
               )}
             onUpdateNote={handleUpdateAnnotation}
+            onRetranscribeInk={handleRetranscribeInk}
             onDelete={handleDeleteAnnotation}
             onExportMarkdown={handleExportAnnotationsMarkdown}
+            onExportAnnotatedPdf={info.format === 'pdf' ? handleExportAnnotatedPdf : undefined}
+          />
+        {:else if sidebarMode === 'statements'}
+          <ViewerStatementsPane
+            {lang}
+            {statements}
+            loading={statementsLoading}
+            onJump={(p, rects) =>
+              jumpToPage(
+                p,
+                rotationDeg === 0 ? rects : rects.map((r) => canonicalRectToViewportRect(r, rotationDeg)),
+                true
+              )}
           />
         {/if}
       </aside>
@@ -3275,10 +3710,32 @@
               {/if}
 
               <!-- Saved non-destructive highlight, note & snip overlays -->
-              {#if pageAnns.length > 0}
+              {#if !hideAnnotations && pageAnns.length > 0}
                 <div class="annotation-layer">
                   {#each pageAnns as ann (ann.id)}
-                    {#if ann.kind !== 'ink'}
+                    {#if isPinnedPageNote(ann)}
+                      {@const pinRect =
+                        draggingPin && draggingPin.ann.id === ann.id
+                          ? { x: draggingPin.canonicalX, y: draggingPin.canonicalY, w: 0.028, h: 0.028 }
+                          : ann.rects[0]}
+                      {@const vr = canonicalRectToViewportRect(pinRect, rotationDeg)}
+                      <button
+                        type="button"
+                        class="ann-note-pin pin-{ann.color}"
+                        class:dragging={draggingPin?.ann.id === ann.id && draggingPin.moved}
+                        style="left: {vr.x * 100}%; top: {vr.y * 100}%;"
+                        title={ann.note_markdown.trim()
+                          ? ann.note_markdown.trim().slice(0, 120)
+                          : tr(lang, 'pinnedNoteTip')}
+                        aria-label={tr(lang, 'pinnedNoteTip')}
+                        onpointerdown={(e) => handlePinPointerDown(ann, slot.pageOrd, e)}
+                        onpointermove={handlePinPointerMove}
+                        onpointerup={(e) => void handlePinPointerUp(e)}
+                        onpointercancel={() => (draggingPin = null)}
+                      >
+                        📝
+                      </button>
+                    {:else if ann.kind !== 'ink'}
                       {#each ann.rects as r}
                         <div
                           class="ann-rect ann-{ann.color}"
@@ -3292,7 +3749,7 @@
               {/if}
 
               <!-- Saved & live vector handwritten ink annotations -->
-              {#if pageInkAnns.length > 0 || pagePendingStrokes.length > 0 || pageLiveStroke}
+              {#if !hideAnnotations && (pageInkAnns.length > 0 || pagePendingStrokes.length > 0 || pageLiveStroke)}
                 {@const shortSidePx = Math.min(slot.width, slot.height)}
                 {@const isNight = colorMode === 'night'}
                 <svg
@@ -3347,8 +3804,9 @@
               {#if inkMode}
                 <div
                   class="ink-capture-overlay"
-                  class:touch-scroll={inkTouchScrolls}
+                  class:touch-scroll={inkTouchScrolls && inkTool !== 'text'}
                   class:eraser-cursor={inkTool === 'eraser'}
+                  class:text-cursor={inkTool === 'text'}
                   onpointerdown={(e) => handleInkPointerDown(slot.pageOrd, e)}
                   onpointermove={(e) => handleInkPointerMove(slot.pageOrd, e)}
                   onpointerup={(e) => handleInkPointerUp(slot.pageOrd, e)}
@@ -3866,79 +4324,141 @@
   .ink-capture-overlay.eraser-cursor {
     cursor: cell;
   }
-  .ink-toolbar-banner {
+  .ink-capture-overlay.text-cursor {
+    cursor: text;
+  }
+  .ann-note-pin {
     position: absolute;
-    top: 44px;
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 30;
+    z-index: 7;
+    pointer-events: auto;
+    transform: translate(-35%, -35%);
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1.5px solid #3b82f6;
+    background: var(--bg-panel);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    padding: 5px 10px;
-    border-radius: 10px;
+    justify-content: center;
+    font-size: 12px;
+    line-height: 1;
+    padding: 0;
+    cursor: grab;
+    touch-action: none;
+    transition: transform 0.12s ease;
+  }
+  .ann-note-pin.dragging {
+    cursor: grabbing;
+    transform: translate(-35%, -35%) scale(1.2);
+    z-index: 25;
+  }
+  .ann-note-pin:hover {
+    transform: translate(-35%, -35%) scale(1.14);
+  }
+  .ann-note-pin.pin-yellow {
+    border-color: #eab308;
+  }
+  .ann-note-pin.pin-green {
+    border-color: #22c55e;
+  }
+  .ann-note-pin.pin-blue {
+    border-color: #3b82f6;
+  }
+  .ann-note-pin.pin-pink {
+    border-color: #ec4899;
+  }
+  .ann-note-pin.pin-red {
+    border-color: #dc2626;
+  }
+  .ann-note-pin.pin-ink {
+    border-color: #475569;
+  }
+  .pinned-note-popover {
+    position: absolute;
+    z-index: 40;
+    width: 292px;
+    max-width: calc(100% - 24px);
+    padding: 9px 10px;
+    border-radius: 9px;
     background: var(--bg-panel);
     border: 1px solid var(--accent);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
-    font-size: 11.5px;
-    max-width: calc(100% - 24px);
-  }
-  .ink-seg {
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.32);
     display: flex;
-    gap: 2px;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12px;
   }
-  .ink-seg button,
-  .ink-mini-btn {
+  .pnp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .pnp-close {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 16px;
+    padding: 0 4px;
+    cursor: pointer;
+  }
+  .pnp-body {
+    max-height: 200px;
+    overflow-y: auto;
+    line-height: 1.45;
+  }
+  .pnp-ctx {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    border-left: 2px solid var(--border);
+    padding-left: 6px;
+    line-height: 1.35;
+  }
+  .pnp-textarea {
+    width: 100%;
+    font-size: 12px;
+    padding: 6px;
+    border-radius: 5px;
     border: 1px solid var(--border);
     background: var(--bg);
     color: var(--text);
+    box-sizing: border-box;
+    font-family: inherit;
+    resize: vertical;
+  }
+  .pnp-live-prev {
+    padding: 5px 7px;
     border-radius: 5px;
-    padding: 2px 7px;
-    font-size: 11px;
+    background: var(--bg-muted);
+    border: 1px solid var(--border);
+    max-height: 110px;
+    overflow-y: auto;
+  }
+  .pnp-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .pnp-btns {
+    display: flex;
+    gap: 5px;
+  }
+  .pnp-btn {
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border-radius: 5px;
     font-weight: 600;
     cursor: pointer;
   }
-  .ink-seg button.active {
+  .pnp-btn.primary {
     background: var(--accent);
     color: #ffffff;
     border-color: var(--accent);
   }
-  .ink-mini-btn:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-  .ink-sep {
-    width: 1px;
-    height: 16px;
-    background: var(--border);
-  }
-  .ink-colors {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .ink-dot {
-    width: 15px;
-    height: 15px;
-    border-radius: 50%;
-    border: 2px solid transparent;
-    padding: 0;
-    cursor: pointer;
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
-  }
-  .ink-dot.selected {
-    border-color: var(--text);
-    transform: scale(1.15);
-  }
-  .ink-touch-chk {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    color: var(--text-muted);
-    cursor: pointer;
-    user-select: none;
+  .pnp-btn.danger {
+    color: var(--danger);
   }
   .snip-drag-box {
     position: absolute;

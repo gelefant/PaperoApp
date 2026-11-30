@@ -42,6 +42,7 @@
     onReorderCollections?: (orderedIds: number[]) => Promise<void>;
     onConfigureCollectionBibSync?: (col: CollectionView) => Promise<void>;
     onSyncCollectionBibNow?: (col: CollectionView) => Promise<void>;
+    onOpenCollectionGraph?: (col: CollectionView) => void;
     onSaveCurrentView?: (name: string) => Promise<void>;
     onApplySavedSearch?: (view: SavedSearchView) => Promise<void>;
     onDeleteSavedSearch?: (id: number) => Promise<void>;
@@ -83,6 +84,7 @@
     onReorderCollections,
     onConfigureCollectionBibSync,
     onSyncCollectionBibNow,
+    onOpenCollectionGraph,
     onSaveCurrentView,
     onApplySavedSearch,
     onDeleteSavedSearch,
@@ -191,16 +193,25 @@
 </script>
 
 {#if collapsed}
-  <aside class="sidebar-rail" aria-label="Barra laterale navigazione chiusa">
+  <aside
+    class="sidebar-rail"
+    aria-label={lang === 'en' ? 'Collapsed navigation sidebar' : 'Barra laterale navigazione chiusa'}
+  >
     <button
       class="rail-btn"
       onclick={onToggleCollapse}
-      title="Espandi barra classificazioni MSC, gruppi e tag"
+      title={lang === 'en'
+        ? 'Expand MSC classifications, topic clusters & tags sidebar'
+        : 'Espandi barra classificazioni MSC, gruppi e tag'}
     >
       ›
     </button>
     {#if hasAnyFilter}
-      <button class="rail-clear" onclick={onClearAllFilters} title="Rimuovi filtri attivi">
+      <button
+        class="rail-clear"
+        onclick={onClearAllFilters}
+        title={lang === 'en' ? 'Clear active filters' : 'Rimuovi filtri attivi'}
+      >
         ✕
       </button>
     {/if}
@@ -215,7 +226,13 @@
             {tr(lang, 'btnClear')}
           </button>
         {/if}
-        <button class="icon-btn" onclick={onToggleCollapse} title="Comprimi barra">‹</button>
+        <button
+          class="icon-btn"
+          onclick={onToggleCollapse}
+          title={lang === 'en' ? 'Collapse sidebar' : 'Comprimi barra'}
+        >
+          ‹
+        </button>
       </div>
     </div>
 
@@ -299,7 +316,7 @@
                       <button
                         type="button"
                         class="edit-btn"
-                        title="Elimina vista salvata"
+                        title={lang === 'en' ? 'Delete saved view' : 'Elimina vista salvata'}
                         onclick={() => onDeleteSavedSearch(sv.id)}
                       >
                         ×
@@ -410,6 +427,19 @@
                         {/if}
                         <span class="cnt confirmed">{col.document_count}</span>
                         <div class="col-hover-acts">
+                          {#if onOpenCollectionGraph && col.document_count > 0}
+                            <button
+                              type="button"
+                              class="edit-btn"
+                              title={tr(lang, 'collectionGraphTip')}
+                              onclick={(e) => {
+                                e.stopPropagation();
+                                onOpenCollectionGraph(col);
+                              }}
+                            >
+                              ☍
+                            </button>
+                          {/if}
                           {#if onConfigureCollectionBibSync}
                             <button
                               type="button"
@@ -430,7 +460,7 @@
                             <button
                               type="button"
                               class="edit-btn"
-                              title="Sposta su"
+                              title={lang === 'en' ? 'Move up' : 'Sposta su'}
                               onclick={() => moveCollection(idx, -1)}
                             >
                               ↑
@@ -440,7 +470,7 @@
                             <button
                               type="button"
                               class="edit-btn"
-                              title="Sposta giù"
+                              title={lang === 'en' ? 'Move down' : 'Sposta giù'}
                               onclick={() => moveCollection(idx, 1)}
                             >
                               ↓
@@ -450,7 +480,7 @@
                             <button
                               type="button"
                               class="edit-btn"
-                              title="Rinomina"
+                              title={lang === 'en' ? 'Rename' : 'Rinomina'}
                               onclick={() => {
                                 editingCollectionId = col.id;
                                 editingCollectionName = col.name;
@@ -463,7 +493,7 @@
                             <button
                               type="button"
                               class="edit-btn"
-                              title="Elimina collezione"
+                              title={lang === 'en' ? 'Delete collection' : 'Elimina collezione'}
                               onclick={() => onDeleteCollection(col.id)}
                             >
                               ×
@@ -493,8 +523,12 @@
               class:active={showAllMsc}
               onclick={() => (showAllMsc = !showAllMsc)}
               title={showAllMsc
-                ? 'Mostra solo classi MSC popolate'
-                : 'Mostra tutte le 63 sezioni MSC2020'}
+                ? lang === 'en'
+                  ? 'Show only populated MSC classes'
+                  : 'Mostra solo classi MSC popolate'
+                : lang === 'en'
+                  ? 'Show all 63 MSC2020 top-level classes'
+                  : 'Mostra tutte le 63 sezioni MSC2020'}
               aria-label={showAllMsc ? tr(lang, 'showPopulatedMsc') : tr(lang, 'showAllMsc')}
             >
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -506,7 +540,9 @@
               class="sb-icon-btn accent"
               disabled={knnBusy}
               onclick={() => onRunKnnProposals()}
-              title="Proponi codici MSC tramite k-NN sugli embeddings locali"
+              title={lang === 'en'
+                ? 'Propose MSC codes via k-NN on local embeddings'
+                : 'Proponi codici MSC tramite k-NN sugli embeddings locali'}
               aria-label={tr(lang, 'proposeKnn')}
             >
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -519,7 +555,11 @@
 
         {#if secOpen.msc}
         {#if visibleMscNodes.length === 0}
-          <p class="empty-note">Nessuna classe MSC assegnata. Clicca “Tutte” o modifica i metadati.</p>
+          <p class="empty-note">
+            {lang === 'en'
+              ? 'No MSC classes assigned yet. Click the eye icon to browse all 63 classes or edit metadata.'
+              : 'Nessuna classe MSC assegnata. Clicca “Tutte” o modifica i metadati.'}
+          </p>
         {:else}
           <ul class="tree-list">
             {#each visibleMscNodes as node (node.code)}
@@ -549,10 +589,17 @@
                   </button>
                   <span class="counts">
                     {#if node.confirmed_count > 0}
-                      <span class="cnt confirmed" title="Confermati">{node.confirmed_count}</span>
+                      <span class="cnt confirmed" title={lang === 'en' ? 'Confirmed' : 'Confermati'}>
+                        {node.confirmed_count}
+                      </span>
                     {/if}
                     {#if node.proposed_count > 0}
-                      <span class="cnt proposed" title="Proposti da confermare">+{node.proposed_count}</span>
+                      <span
+                        class="cnt proposed"
+                        title={lang === 'en' ? 'Proposed (pending review)' : 'Proposti da confermare'}
+                      >
+                        +{node.proposed_count}
+                      </span>
                     {/if}
                   </span>
                 </div>
@@ -601,7 +648,9 @@
             class="sb-icon-btn accent"
             disabled={clusteringBusy}
             onclick={() => onRunClustering()}
-            title="Calcola cluster tematici (k-means sferico + c-TF-IDF) sugli embeddings locali"
+            title={lang === 'en'
+              ? 'Compute topic clusters (spherical k-means + c-TF-IDF) on local embeddings'
+              : 'Calcola cluster tematici (k-means sferico + c-TF-IDF) sugli embeddings locali'}
             aria-label={tr(lang, 'clusterize')}
           >
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -615,7 +664,11 @@
 
         {#if secOpen.clusters}
         {#if clusters.length === 0}
-          <p class="empty-note">Nessun gruppo generato. Indicizza gli embeddings e premi Clusterizza.</p>
+          <p class="empty-note">
+            {lang === 'en'
+              ? 'No topic clusters yet. Index semantic embeddings and click Cluster.'
+              : 'Nessun gruppo generato. Indicizza gli embeddings e premi Clusterizza.'}
+          </p>
         {:else}
           <ul class="cluster-list">
             {#each clusters as cl (cl.id)}
@@ -653,7 +706,7 @@
                     <button
                       class="edit-btn"
                       onclick={() => startRename(cl)}
-                      title="Rinomina e blocca etichetta"
+                      title={lang === 'en' ? 'Rename & lock cluster label' : 'Rinomina e blocca etichetta'}
                     >
                       ✎
                     </button>
@@ -679,7 +732,7 @@
         </div>
         {#if secOpen.tags}
         {#if tags.length === 0}
-          <p class="empty-note">Nessun tag assegnato.</p>
+          <p class="empty-note">{lang === 'en' ? 'No tags assigned yet.' : 'Nessun tag assegnato.'}</p>
         {:else}
           <div class="tag-cloud">
             {#each tags as tg (tg.id)}

@@ -154,7 +154,12 @@
                     </span>
                     <strong class="cl-title">{item.title}</strong>
                   </div>
-                  <span class="cl-cite-count" title="Documenti della tua libreria che citano quest'opera">
+                  <span
+                    class="cl-cite-count"
+                    title={lang === 'en'
+                      ? 'Documents in your library citing this work'
+                      : "Documenti della tua libreria che citano quest'opera"}
+                  >
                     {lang === 'en'
                       ? `Cited by ${item.cited_by_count}`
                       : `Citato da ${item.cited_by_count}`}

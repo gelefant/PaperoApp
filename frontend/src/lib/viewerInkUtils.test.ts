@@ -6,9 +6,11 @@ import {
   computeStrokesBoundingRect,
   findInkAnnotationsToMerge,
   hitTestStrokesForErase,
+  joinOrderedWordBoxes,
   simplifyStrokePoints,
   strokeToViewportSvgPath,
   viewportToCanonicalPoint,
+  wordOverlapsAnyBox,
 } from './viewerInkUtils';
 
 function makeInkAnnotation(id: number, strokes: InkStroke[]): FileAnnotation {
@@ -177,5 +179,23 @@ describe('viewerInkUtils', () => {
       0
     );
     expect(curvePath).toContain('Q 200 150');
+  });
+
+  it('extracts only overlapping words in reading order and rejoins hyphenated breaks', () => {
+    const strokeBox = [{ left: 100, top: 100, right: 260, bottom: 118 }];
+    // Word inside highlighter band matches
+    expect(wordOverlapsAnyBox({ left: 110, top: 102, right: 170, bottom: 116 }, strokeBox)).toBe(true);
+    // Word on the line right below (barely touching edge) is excluded
+    expect(wordOverlapsAnyBox({ left: 110, top: 117, right: 170, bottom: 132 }, strokeBox)).toBe(false);
+    // Word completely to the right of highlighter is excluded
+    expect(wordOverlapsAnyBox({ left: 280, top: 102, right: 340, bottom: 116 }, strokeBox)).toBe(false);
+
+    const joined = joinOrderedWordBoxes([
+      { text: 'mani-', rect: { left: 200, top: 100, right: 250, bottom: 114 } },
+      { text: 'compact', rect: { left: 100, top: 101, right: 160, bottom: 114 } },
+      { text: 'fold', rect: { left: 100, top: 120, right: 140, bottom: 134 } },
+      { text: 'Kahler', rect: { left: 165, top: 100, right: 196, bottom: 114 } },
+    ]);
+    expect(joined).toBe('compact Kahler manifold');
   });
 });

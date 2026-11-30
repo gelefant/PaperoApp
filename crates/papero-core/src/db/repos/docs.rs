@@ -45,6 +45,17 @@ pub struct PassageView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStatementItem {
+    pub passage_id: u64,
+    pub page_ord: u32,
+    pub printed_label: Option<String>,
+    pub statement_kind: String,
+    pub statement_label: String,
+    pub snippet: String,
+    pub bboxes: Vec<NormalizedRect>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilePageInsert {
     pub file_id: i64,
     pub page_ord: u32,
@@ -995,4 +1006,74 @@ pub fn hydrate_bm25_results_filtered(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(results)
+}
+
+/// Lists all detected mathematical statements (theorems, lemmas, propositions, definitions,
+/// corollaries, remarks, examples, conjectures) for a single file in reading order.
+/// Reuses already-extracted `passages` (falling back to live detection for older rows).
+pub fn list_file_statements(conn: &Connection, file_id: i64) -> Result<Vec<FileStatementItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, page_ord, printed_label, statement_kind, statement_label, text_content, bboxes_blob
+         FROM passages
+         WHERE file_id = ?1 AND is_alt_formula = 0
+         ORDER BY page_ord ASC, chunk_index ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![file_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)? as u64,
+            r.get::<_, i64>(1)?.max(1) as u32,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Vec<u8>>(6)?,
+        ))
+    })?;
+
+    let mut out: Vec<FileStatementItem> = Vec::new();
+    let mut last_key: Option<(u32, String)> = None;
+
+    for row in rows {
+        let (passage_id, page_ord, printed_label, stored_kind, stored_label, text_content, blob) =
+            row?;
+        let (kind, label) = match (stored_kind, stored_label) {
+            (Some(k), Some(l)) if !k.trim().is_empty() && !l.trim().is_empty() => (k, l),
+            (Some(k), None) if !k.trim().is_empty() => {
+                let fallback_label = crate::extract::statements::detect_math_statement(&text_content)
+                    .map(|d| d.label)
+                    .unwrap_or_else(|| k.clone());
+                (k, fallback_label)
+            }
+            _ => match crate::extract::statements::detect_math_statement(&text_content) {
+                Some(det) => (det.kind.to_string(), det.label),
+                None => continue,
+            },
+        };
+
+        let key = (page_ord, label.to_ascii_lowercase());
+        if last_key.as_ref() == Some(&key) {
+            continue;
+        }
+        last_key = Some(key);
+
+        let collapsed = text_content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet = if collapsed.chars().count() <= 240 {
+            collapsed
+        } else {
+            let cut: String = collapsed.chars().take(240).collect();
+            format!("{cut}…")
+        };
+
+        out.push(FileStatementItem {
+            passage_id,
+            page_ord,
+            printed_label,
+            statement_kind: kind,
+            statement_label: label,
+            snippet,
+            bboxes: unpack_bboxes(&blob),
+        });
+    }
+
+    Ok(out)
 }

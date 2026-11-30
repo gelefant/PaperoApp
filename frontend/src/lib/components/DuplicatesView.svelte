@@ -147,24 +147,26 @@
                     disabled={!m.is_available}
                     onclick={() => onOpenMember(m)}
                   >
-                    Apri
+                    {lang === 'en' ? 'Open' : 'Apri'}
                   </button>
                   <button
                     type="button"
                     disabled={!m.is_available}
                     onclick={() => onRevealFile(m.file_id)}
-                    title="Mostra nella cartella"
+                    title={lang === 'en' ? 'Reveal in folder' : 'Mostra nella cartella'}
                   >
-                    Cartella
+                    {lang === 'en' ? 'Folder' : 'Cartella'}
                   </button>
                   {#if g.status === 'pending'}
                     <button
                       type="button"
                       class="primary"
                       onclick={() => onMerge(g.group_id, m.document_id)}
-                      title="Mantieni questo record bibliografico ed elimina gli altri record duplicati dal catalogo"
+                      title={lang === 'en'
+                        ? 'Keep this bibliographic record and merge duplicate records in the catalog (source files are never modified)'
+                        : 'Mantieni questo record bibliografico ed elimina gli altri record duplicati dal catalogo'}
                     >
-                      Mantieni questo
+                      {lang === 'en' ? 'Keep this' : 'Mantieni questo'}
                     </button>
                   {/if}
                 </div>
@@ -174,17 +176,17 @@
 
           <div class="group-footer">
             <button type="button" onclick={() => onOpenSideBySide(g.members)}>
-              Confronta affiancati
+              {lang === 'en' ? 'Compare side-by-side' : 'Confronta affiancati'}
             </button>
             {#if g.status === 'pending'}
               <button type="button" onclick={() => onResolve(g.group_id, 'distinct')}>
-                Distinti
+                {lang === 'en' ? 'Distinct' : 'Distinti'}
               </button>
               <button type="button" onclick={() => onResolve(g.group_id, 'versions')}>
-                Versioni
+                {lang === 'en' ? 'Versions' : 'Versioni'}
               </button>
               <button type="button" onclick={() => onResolve(g.group_id, 'editions')}>
-                Edizioni libro
+                {lang === 'en' ? 'Book editions' : 'Edizioni libro'}
               </button>
             {/if}
           </div>

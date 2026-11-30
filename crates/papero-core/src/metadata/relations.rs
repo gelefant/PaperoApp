@@ -50,6 +50,34 @@ pub struct DocumentRelationsView {
     pub published_notice: Option<PreprintPublishedNotice>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CitationGraphNode {
+    pub document_id: i64,
+    pub file_id: i64,
+    pub title: String,
+    pub authors_summary: String,
+    pub year: Option<i64>,
+    pub work_type: String,
+    pub in_collection: bool,
+    pub in_degree: usize,
+    pub out_degree: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CitationGraphEdge {
+    pub source_doc_id: i64,
+    pub target_doc_id: i64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CollectionCitationGraph {
+    pub collection_id: i64,
+    pub collection_name: String,
+    pub nodes: Vec<CitationGraphNode>,
+    pub edges: Vec<CitationGraphEdge>,
+}
+
 /// Computes top-K similar documents on-the-fly directly from the already-mmapped HNSW `usearch`
 /// passage index (zero extra indexing, `< 5ms` even on large libraries).
 pub fn find_similar_documents(
@@ -825,6 +853,189 @@ pub fn get_document_relations(
         cites: to_links(cites_ids),
         cited_by: to_links(cited_by_ids),
         published_notice,
+    })
+}
+
+/// Builds an on-demand local citation graph for a Collection (`100%` offline from cached
+/// bibliographic references and extracted bibliography pages).
+///
+/// When `include_neighbors` is `false`, returns only citation edges between papers inside the
+/// collection. When `true`, also includes up to 80 directly linked local papers outside the
+/// collection (ordered by number of connections to the collection).
+pub fn build_collection_citation_graph(
+    db: &crate::db::Database,
+    collection_id: i64,
+    include_neighbors: bool,
+) -> Result<CollectionCitationGraph> {
+    let (collection_name, member_ids): (String, Vec<i64>) = {
+        let r = db.reader();
+        let name: Option<String> = r
+            .query_row(
+                "SELECT name FROM collections WHERE id = ?1",
+                params![collection_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(collection_name) = name else {
+            return Err(crate::error::CoreError::NotFound(format!(
+                "collection {collection_id}"
+            )));
+        };
+        let mut stmt = r.prepare(
+            "SELECT document_id FROM collection_documents WHERE collection_id = ?1 ORDER BY document_id ASC",
+        )?;
+        let rows = stmt.query_map(params![collection_id], |row| row.get::<_, i64>(0))?;
+        let ids = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        (collection_name, ids)
+    };
+
+    if member_ids.is_empty() {
+        return Ok(CollectionCitationGraph {
+            collection_id,
+            collection_name,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        });
+    }
+
+    // Refresh local citation edges for collection members (100% offline, capped at 250 members)
+    for &doc_id in member_ids.iter().take(250) {
+        let _ = refresh_local_citations_on_db(db, doc_id);
+    }
+
+    let member_set: HashSet<i64> = member_ids.iter().copied().collect();
+    let r = db.reader();
+
+    // Fetch all citation edges touching at least one member of the collection
+    let mut raw_edges: Vec<(i64, i64, String)> = Vec::new();
+    for chunk in member_ids.chunks(400) {
+        let ph = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = if include_neighbors {
+            format!(
+                "SELECT citing_doc_id, cited_doc_id, source
+                 FROM document_citations
+                 WHERE citing_doc_id IN ({ph}) OR cited_doc_id IN ({ph})"
+            )
+        } else {
+            format!(
+                "SELECT citing_doc_id, cited_doc_id, source
+                 FROM document_citations
+                 WHERE citing_doc_id IN ({ph}) AND cited_doc_id IN ({ph})"
+            )
+        };
+        let mut stmt = r.prepare(&sql)?;
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            raw_edges.push(row?);
+        }
+    }
+
+    // Deduplicate edges and cap external neighbor nodes to keep large graphs legible
+    let mut seen_pairs: HashSet<(i64, i64)> = HashSet::new();
+    let mut dedup_edges: Vec<(i64, i64, String)> = Vec::new();
+    let mut neighbor_counts: HashMap<i64, usize> = HashMap::new();
+    for (src, dst, origin) in raw_edges {
+        if src == dst {
+            continue;
+        }
+        let src_in = member_set.contains(&src);
+        let dst_in = member_set.contains(&dst);
+        if !include_neighbors && !(src_in && dst_in) {
+            continue;
+        }
+        if include_neighbors && !src_in && !dst_in {
+            continue;
+        }
+        if !seen_pairs.insert((src, dst)) {
+            continue;
+        }
+        if !src_in {
+            *neighbor_counts.entry(src).or_insert(0) += 1;
+        }
+        if !dst_in {
+            *neighbor_counts.entry(dst).or_insert(0) += 1;
+        }
+        dedup_edges.push((src, dst, origin));
+    }
+
+    let allowed_neighbors: HashSet<i64> = if include_neighbors && !neighbor_counts.is_empty() {
+        let mut ranked: Vec<(i64, usize)> = neighbor_counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.into_iter().take(80).map(|(id, _)| id).collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut all_node_ids: Vec<i64> = member_ids.clone();
+    all_node_ids.extend(allowed_neighbors.iter().copied());
+    all_node_ids.sort_unstable();
+    all_node_ids.dedup();
+
+    let meta_map = hydrate_brief_docs(&r, &all_node_ids)?;
+
+    let mut edges: Vec<CitationGraphEdge> = Vec::new();
+    let mut in_deg: HashMap<i64, usize> = HashMap::new();
+    let mut out_deg: HashMap<i64, usize> = HashMap::new();
+    for (src, dst, origin) in dedup_edges {
+        if !meta_map.contains_key(&src) || !meta_map.contains_key(&dst) {
+            continue;
+        }
+        let src_ok = member_set.contains(&src) || allowed_neighbors.contains(&src);
+        let dst_ok = member_set.contains(&dst) || allowed_neighbors.contains(&dst);
+        if !src_ok || !dst_ok {
+            continue;
+        }
+        *out_deg.entry(src).or_insert(0) += 1;
+        *in_deg.entry(dst).or_insert(0) += 1;
+        edges.push(CitationGraphEdge {
+            source_doc_id: src,
+            target_doc_id: dst,
+            source: origin,
+        });
+    }
+
+    let mut nodes: Vec<CitationGraphNode> = all_node_ids
+        .into_iter()
+        .filter_map(|did| {
+            let (file_id, title, authors_summary, year, work_type) = meta_map.get(&did)?;
+            Some(CitationGraphNode {
+                document_id: did,
+                file_id: *file_id,
+                title: title.clone(),
+                authors_summary: authors_summary.clone(),
+                year: *year,
+                work_type: work_type.clone(),
+                in_collection: member_set.contains(&did),
+                in_degree: *in_deg.get(&did).unwrap_or(&0),
+                out_degree: *out_deg.get(&did).unwrap_or(&0),
+            })
+        })
+        .collect();
+
+    nodes.sort_by(|a, b| {
+        b.in_collection
+            .cmp(&a.in_collection)
+            .then_with(|| (b.in_degree + b.out_degree).cmp(&(a.in_degree + a.out_degree)))
+            .then_with(|| a.year.unwrap_or(9999).cmp(&b.year.unwrap_or(9999)))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+
+    Ok(CollectionCitationGraph {
+        collection_id,
+        collection_name,
+        nodes,
+        edges,
     })
 }
 
@@ -2848,5 +3059,82 @@ mod tests {
         )
         .unwrap();
         assert!(miss.is_none(), "Part II should not match Part I: {miss:?}");
+    }
+
+    #[test]
+    fn builds_collection_citation_graph_with_and_without_external_neighbors() {
+        use crate::db::repos::docs::NewFileRecord;
+        use crate::db::repos::roots::{insert_source_root, NewSourceRoot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("col_graph.sqlite"), 2).unwrap();
+        {
+            let w = db.writer();
+            insert_source_root(
+                &w,
+                &NewSourceRoot {
+                    id: "r1".into(),
+                    label: "Papers".into(),
+                    root_path: "/tmp/r1".into(),
+                    is_network_or_cloud: false,
+                },
+            )
+            .unwrap();
+            let add_doc = |title: &str, year: i64, hash: &str| -> i64 {
+                let did = create_heuristic_document(&w, title).unwrap();
+                w.execute("UPDATE documents SET year = ?1 WHERE id = ?2", params![year, did])
+                    .unwrap();
+                let rel = format!("{hash}.pdf");
+                insert_file_record(
+                    &w,
+                    &NewFileRecord {
+                        document_id: did,
+                        root_id: "r1",
+                        rel_path: &rel,
+                        format: "pdf",
+                        size_bytes: 100,
+                        mtime_ns: 1,
+                        blake3_hash: hash,
+                        index_state: "ready",
+                    },
+                )
+                .unwrap();
+                did
+            };
+            let d1 = add_doc("Foundations of Hodge Theory", 1978, "d1");
+            let d2 = add_doc("Non-abelian Hodge Correspondence", 1992, "d2");
+            let d3 = add_doc("External Survey on Higgs Bundles", 2018, "d3");
+
+            w.execute(
+                "INSERT INTO collections (id, name, color_hex, sort_order, created_at, updated_at)
+                 VALUES (10, 'Hodge', '#3b82f6', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            w.execute(
+                "INSERT INTO collection_documents (collection_id, document_id, added_at)
+                 VALUES (10, ?1, 1), (10, ?2, 1)",
+                params![d1, d2],
+            )
+            .unwrap();
+            // d2 cites d1 (internal); d3 cites d1 (external neighbor)
+            w.execute(
+                "INSERT INTO document_citations (citing_doc_id, cited_doc_id, source)
+                 VALUES (?1, ?2, 'doi'), (?3, ?2, 'arxiv')",
+                params![d2, d1, d3],
+            )
+            .unwrap();
+        }
+
+        let inner = build_collection_citation_graph(&db, 10, false).unwrap();
+        assert_eq!(inner.collection_name, "Hodge");
+        assert_eq!(inner.nodes.len(), 2);
+        assert_eq!(inner.edges.len(), 1);
+        assert!(inner.nodes.iter().all(|n| n.in_collection));
+
+        let with_ext = build_collection_citation_graph(&db, 10, true).unwrap();
+        assert_eq!(with_ext.nodes.len(), 3);
+        assert_eq!(with_ext.edges.len(), 2);
+        assert_eq!(with_ext.nodes.iter().filter(|n| !n.in_collection).count(), 1);
     }
 }

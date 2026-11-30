@@ -579,6 +579,29 @@ pub fn list_annotations_for_file(conn: &Connection, file_id: i64) -> Result<Vec<
     list_annotations_for_hash(conn, &hash)
 }
 
+pub fn list_all_ink_annotations(
+    conn: &Connection,
+    only_empty_transcript: bool,
+) -> Result<Vec<FileAnnotation>> {
+    let sql = if only_empty_transcript {
+        "SELECT id, blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown,
+                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text
+         FROM file_annotations
+         WHERE kind = 'ink' AND TRIM(ink_transcript) = ''
+         ORDER BY updated_at DESC, id DESC"
+    } else {
+        "SELECT id, blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown,
+                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text
+         FROM file_annotations
+         WHERE kind = 'ink'
+         ORDER BY updated_at DESC, id DESC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], row_to_annotation)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
 pub fn create_annotation_for_file(
     conn: &Connection,
     file_id: i64,
@@ -587,7 +610,10 @@ pub fn create_annotation_for_file(
     let hash = lookup_file_hash(conn, file_id)?;
     let mut enriched = input.clone();
     let kind = normalize_kind(&enriched.kind);
-    if matches!(kind, "ink" | "snip") && enriched.context_text.trim().is_empty() {
+    if matches!(kind, "ink" | "snip" | "note")
+        && enriched.context_text.trim().is_empty()
+        && enriched.quoted_text.trim().is_empty()
+    {
         let union_rect = enriched
             .rects
             .iter()
@@ -1845,6 +1871,66 @@ mod tests {
         assert!(md.contains("### Nota a mano — p. 5"));
         assert!(md.contains("_Trascrizione:_ controllare compatezza"));
         assert!(md.contains("[Theorem 3.2]"));
+
+        // 4. Pinned typed keyboard note (no selected quoted_text, anchored by pin rect) gets spatial context
+        let pinned = create_annotation_for_file(
+            &w,
+            file_id,
+            &NewFileAnnotation {
+                page_ord: 5,
+                kind: "note".into(),
+                color: "blue".into(),
+                rects: vec![NormalizedRect {
+                    x: 0.85,
+                    y: 0.32,
+                    w: 0.028,
+                    h: 0.028,
+                }],
+                quoted_text: String::new(),
+                note_markdown: "Recall Hodge decomposition here.".into(),
+                image_data_url: None,
+                strokes: Vec::new(),
+                ink_transcript: String::new(),
+                context_text: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(pinned.context_text.contains("[Theorem 3.2]"));
+        let pinned_hits = search_annotations(&w, "Hodge", None).unwrap();
+        assert_eq!(pinned_hits.len(), 1);
+        assert_eq!(pinned_hits[0].annotation.id, pinned.id);
+
+        // 5. Freehand highlighter ink note with exact DOM-extracted quoted_text preserves it cleanly
+        let hi_ink = create_annotation_for_file(
+            &w,
+            file_id,
+            &NewFileAnnotation {
+                page_ord: 5,
+                kind: "ink".into(),
+                color: "yellow".into(),
+                rects: vec![NormalizedRect {
+                    x: 0.14,
+                    y: 0.31,
+                    w: 0.35,
+                    h: 0.03,
+                }],
+                quoted_text: "compact Kahler manifold".into(),
+                note_markdown: String::new(),
+                image_data_url: None,
+                strokes: vec![InkStroke {
+                    id: "hi1".into(),
+                    tool: "highlighter".into(),
+                    color: "yellow".into(),
+                    width_norm: 0.022,
+                    points: vec![[0.14, 0.325, 0.5], [0.49, 0.325, 0.5]],
+                }],
+                ink_transcript: String::new(),
+                context_text: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(hi_ink.quoted_text, "compact Kahler manifold");
+        assert!(hi_ink.context_text.is_empty());
     }
 
     #[test]

@@ -263,17 +263,17 @@ pub fn resolve_disambiguated_cite_key_for_doc(
     Ok((resolved_key, formatted_bibtex))
 }
 
-/// Verifies `dest` is strictly outside all configured read-only `source_roots` directories,
-/// then writes `content` atomically via a temporary sibling file (Windows sharing-safe).
-pub fn write_bibtex_file_atomically(
+/// Ensures `dest` is strictly outside all configured read-only `source_roots` directories.
+pub fn assert_path_outside_source_roots(
     dest: &Path,
-    content: &str,
     source_root_paths: &[String],
+    file_label: &str,
 ) -> Result<()> {
     if dest.as_os_str().is_empty() {
-        return Err(CoreError::Config("BibTeX destination path is empty".into()));
+        return Err(CoreError::Config(format!(
+            "{file_label} destination path is empty"
+        )));
     }
-
     let check_dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -283,11 +283,21 @@ pub fn write_bibtex_file_atomically(
         let canon_root = canonicalize_best_effort(Path::new(root_raw));
         if path_is_inside(&canon_parent, &canon_root) {
             return Err(CoreError::Config(format!(
-                "Strictly read-only guard: cannot write .bib file inside source folder '{}'",
-                root_raw
+                "Strictly read-only guard: cannot write {file_label} inside source folder '{root_raw}'"
             )));
         }
     }
+    Ok(())
+}
+
+/// Verifies `dest` is strictly outside all configured read-only `source_roots` directories,
+/// then writes `content` atomically via a temporary sibling file (Windows sharing-safe).
+pub fn write_bibtex_file_atomically(
+    dest: &Path,
+    content: &str,
+    source_root_paths: &[String],
+) -> Result<()> {
+    assert_path_outside_source_roots(dest, source_root_paths, ".bib file")?;
 
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {

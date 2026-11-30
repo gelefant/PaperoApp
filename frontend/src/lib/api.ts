@@ -480,10 +480,28 @@ export const api = {
       fileId: fileId ?? null,
     }),
   getInkOcrStatus: () => invoke<import('./types').SystemInkOcrStatus>('get_ink_ocr_status_cmd'),
+  retranscribeInkAnnotation: (annotationId: number) =>
+    invoke<FileAnnotation>('retranscribe_ink_annotation_cmd', { annotationId }),
+  retranscribeAllInkAnnotations: (onlyEmpty = false) =>
+    invoke<import('./types').InkBatchOcrReport>('retranscribe_all_ink_annotations_cmd', {
+      onlyEmpty,
+    }),
   exportAnnotationsMarkdown: (fileId?: number | null, filePath?: string | null) =>
     invoke<string>('export_annotations_markdown_cmd', {
       fileId: fileId ?? null,
       filePath: filePath ?? null,
+    }),
+  exportAnnotatedPdf: (fileId: number, outputPath: string) =>
+    invoke<import('./types').AnnotatedPdfExportReport>('export_annotated_pdf_cmd', {
+      fileId,
+      outputPath,
+    }),
+  listFileStatements: (fileId: number) =>
+    invoke<import('./types').FileStatementItem[]>('list_file_statements_cmd', { fileId }),
+  getCollectionCitationGraph: (collectionId: number, includeNeighbors = false) =>
+    invoke<import('./types').CollectionCitationGraph>('get_collection_citation_graph_cmd', {
+      collectionId,
+      includeNeighbors,
     }),
   upsertReadingState: (fileId: number, patch: ReadingStatePatch) =>
     invoke<FileReadingState>('upsert_reading_state_cmd', { fileId, patch }),

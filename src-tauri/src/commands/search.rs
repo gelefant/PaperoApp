@@ -1,4 +1,5 @@
 use crate::state::AppState;
+use papero_core::db::repos::annotations::embed_missing_annotations;
 use papero_core::db::repos::docs::{list_documents_for_ui, ContentSearchDocResult, DocumentListItem};
 use papero_core::extract::alt_text::{import_alt_formula_markdown, AltFormulaImportReport};
 use papero_core::index::hybrid::{
@@ -209,6 +210,21 @@ pub(crate) fn spawn_background_embedder(state: Arc<AppState>) {
                 if rep.succeeded > 0 {
                     state.schedule_auto_backup();
                 }
+            }
+            // Low-priority note-embedding backfill strictly gated on `count_total_annotations > 0`
+            // inside `embed_missing_annotations` (zero model load when no annotations exist).
+            if !ctrl.is_cancelled() {
+                let models_dir = state.paths.models_dir.clone();
+                let ort_lib = cfg.onnxruntime_lib_path.clone();
+                let threads = cfg.max_worker_threads.max(1);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = embed_missing_annotations(
+                        &state.db,
+                        profile,
+                        state.embedder_slot.as_ref(),
+                        || OnnxEmbedder::load_isolated(&models_dir, profile, ort_lib.as_deref(), threads),
+                    );
+                }));
             }
             if ctrl.is_cancelled() && !state.embed_worker_reschedule.load(Ordering::SeqCst) {
                 break;

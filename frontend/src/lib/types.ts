@@ -909,3 +909,49 @@ export interface UpdateCheckResult {
   release_notes: string | null;
   published_at: string | null;
 }
+
+export interface AnnotatedPdfExportReport {
+  output_path: string;
+  pages_annotated: number;
+  annotations_rendered: number;
+}
+
+export interface InkBatchOcrReport {
+  total: number;
+  transcribed: number;
+}
+
+export interface FileStatementItem {
+  passage_id: number;
+  page_ord: number;
+  printed_label: string | null;
+  statement_kind: string;
+  statement_label: string;
+  snippet: string;
+  bboxes: NormalizedRect[];
+}
+
+export interface CitationGraphNode {
+  document_id: number;
+  file_id: number;
+  title: string;
+  authors_summary: string;
+  year: number | null;
+  work_type: string;
+  in_collection: boolean;
+  in_degree: number;
+  out_degree: number;
+}
+
+export interface CitationGraphEdge {
+  source_doc_id: number;
+  target_doc_id: number;
+  source: string;
+}
+
+export interface CollectionCitationGraph {
+  collection_id: number;
+  collection_name: string;
+  nodes: CitationGraphNode[];
+  edges: CitationGraphEdge[];
+}

@@ -477,3 +477,157 @@ export const INK_COLORS: { id: InkColor; hex: string; labelIt: string; labelEn: 
   { id: 'pink', hex: '#db2777', labelIt: 'Rosa', labelEn: 'Pink' },
   { id: 'yellow', hex: '#eab308', labelIt: 'Giallo', labelEn: 'Yellow' },
 ];
+
+export interface BoxRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface PositionedWordBox {
+  text: string;
+  rect: BoxRect;
+}
+
+/**
+ * Checks whether a word bounding box meaningfully overlaps at least one stroke bounding box
+ * (requiring >= 25% horizontal overlap and >= 20% vertical overlap so adjacent lines are excluded).
+ */
+export function wordOverlapsAnyBox(wordRect: BoxRect, strokeBoxes: BoxRect[]): boolean {
+  const ww = wordRect.right - wordRect.left;
+  const wh = wordRect.bottom - wordRect.top;
+  if (ww <= 0.5 || wh <= 0.5) return false;
+  for (const sb of strokeBoxes) {
+    const sh = sb.bottom - sb.top;
+    if (sh <= 0.5) continue;
+    const hOv = Math.min(wordRect.right, sb.right) - Math.max(wordRect.left, sb.left);
+    if (hOv <= 0) continue;
+    const vOv = Math.min(wordRect.bottom, sb.bottom) - Math.max(wordRect.top, sb.top);
+    if (vOv <= 0) continue;
+    const minH = Math.min(wh, sh);
+    if (hOv / ww >= 0.25 && vOv / minH >= 0.2) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Sorts extracted overlapping word boxes into natural reading order (top-to-bottom grouped by visual
+ * line, left-to-right within each line) and rejoins hyphenated line breaks cleanly.
+ */
+export function joinOrderedWordBoxes(words: PositionedWordBox[], maxChars = 600): string {
+  if (words.length === 0) return '';
+  const sorted = [...words].sort((a, b) => {
+    const ah = Math.max(4, a.rect.bottom - a.rect.top);
+    const bh = Math.max(4, b.rect.bottom - b.rect.top);
+    const lineTol = Math.min(ah, bh) * 0.55;
+    const aMid = (a.rect.top + a.rect.bottom) * 0.5;
+    const bMid = (b.rect.top + b.rect.bottom) * 0.5;
+    if (Math.abs(aMid - bMid) <= lineTol) {
+      return a.rect.left - b.rect.left;
+    }
+    return aMid - bMid;
+  });
+
+  let out = '';
+  let prevBottom = -Infinity;
+  let prevTop = -Infinity;
+  for (const w of sorted) {
+    const token = w.text.trim();
+    if (!token) continue;
+    const isNewLine = prevBottom > -Infinity && w.rect.top > prevTop + Math.max(4, (prevBottom - prevTop) * 0.65);
+    if (out.length === 0) {
+      out = token;
+    } else if (isNewLine && out.endsWith('-') && /^[a-zà-öø-ÿ]/i.test(token)) {
+      out = out.slice(0, -1) + token;
+    } else {
+      out += ' ' + token;
+    }
+    prevTop = w.rect.top;
+    prevBottom = w.rect.bottom;
+    if (out.length >= maxChars) {
+      out = out.slice(0, maxChars).trimEnd() + '…';
+      break;
+    }
+  }
+  return out.trim();
+}
+
+/**
+ * Extracts exact printed words underneath freehand highlighter (or direct-overlap pen) strokes
+ * directly from the rendered PDF.js `.textLayer` or DjVu `.djvu-text-layer` DOM inside `slotEl`.
+ * Returns `''` when strokes sit in a blank margin or on a scanned page with no text layer.
+ */
+export function extractExactTextUnderStrokes(
+  slotEl: HTMLElement | null,
+  strokes: InkStroke[],
+  rotationDeg: number
+): string {
+  if (!slotEl || strokes.length === 0 || typeof document === 'undefined') return '';
+  const slotBounds = slotEl.getBoundingClientRect();
+  if (slotBounds.width <= 1 || slotBounds.height <= 1) return '';
+
+  // Compute tight per-stroke client rects in viewport pixel space so separate highlighted lines
+  // never capture unselected lines in between.
+  const strokeBoxes: BoxRect[] = [];
+  for (const st of strokes) {
+    const canonRect = computeStrokesBoundingRect([st]);
+    if (!canonRect) continue;
+    const vp = canonicalRectToViewportRect(canonRect, rotationDeg);
+    strokeBoxes.push({
+      left: slotBounds.left + vp.x * slotBounds.width,
+      top: slotBounds.top + vp.y * slotBounds.height,
+      right: slotBounds.left + (vp.x + vp.w) * slotBounds.width,
+      bottom: slotBounds.top + (vp.y + vp.h) * slotBounds.height,
+    });
+  }
+  if (strokeBoxes.length === 0) return '';
+
+  const spans = slotEl.querySelectorAll<HTMLElement>('.textLayer span, .djvu-text-layer .djvu-text-span');
+  if (spans.length === 0) return '';
+
+  const matchedWords: PositionedWordBox[] = [];
+  const range = document.createRange();
+
+  for (const span of spans) {
+    const rawText = span.textContent ?? '';
+    if (!rawText.trim()) continue;
+    const sr = span.getBoundingClientRect();
+    const spanBox: BoxRect = { left: sr.left, top: sr.top, right: sr.right, bottom: sr.bottom };
+    if (!wordOverlapsAnyBox(spanBox, strokeBoxes)) continue;
+
+    // Walk individual word offsets inside the span's text nodes for exact word-level extraction
+    let foundGranular = false;
+    for (const child of Array.from(span.childNodes)) {
+      if (child.nodeType !== Node.TEXT_NODE) continue;
+      const txt = child.textContent ?? '';
+      const wordRe = /\S+/g;
+      let m: RegExpExecArray | null;
+      while ((m = wordRe.exec(txt)) !== null) {
+        try {
+          range.setStart(child, m.index);
+          range.setEnd(child, m.index + m[0].length);
+          const wr = range.getBoundingClientRect();
+          if (wr.width > 0.5 && wr.height > 0.5) {
+            foundGranular = true;
+            const wb: BoxRect = { left: wr.left, top: wr.top, right: wr.right, bottom: wr.bottom };
+            if (wordOverlapsAnyBox(wb, strokeBoxes)) {
+              matchedWords.push({ text: m[0], rect: wb });
+            }
+          }
+        } catch {
+          // Ignore malformed text range offsets
+        }
+      }
+    }
+
+    // Fallback for transformed spans where Range rects are unavailable
+    if (!foundGranular) {
+      matchedWords.push({ text: rawText.trim(), rect: spanBox });
+    }
+  }
+
+  return joinOrderedWordBoxes(matchedWords, 600);
+}

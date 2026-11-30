@@ -5,12 +5,14 @@ use papero_core::credentials::load_secret_key;
 use papero_core::db::repos::annotations::{
     count_total_annotations, create_annotation_for_file, delete_annotation,
     embed_single_annotation, export_annotations_markdown, get_annotation_by_id,
-    list_annotations_for_file, lookup_document_id_for_file, lookup_file_id_for_hash,
-    lookup_page_aspect_for_file, search_annotations_hybrid, set_annotation_ink_transcript,
-    set_document_reading_status, set_document_starred, toggle_page_bookmark, update_annotation,
-    upsert_reading_state_for_file, AnnotationSearchHit, AnnotationSemanticSearchContext,
-    FileAnnotation, FileReadingState, NewFileAnnotation, ReadingStatePatch, UpdateFileAnnotation,
+    list_all_ink_annotations, list_annotations_for_file, lookup_document_id_for_file,
+    lookup_file_id_for_hash, lookup_page_aspect_for_file, search_annotations_hybrid,
+    set_annotation_ink_transcript, set_document_reading_status, set_document_starred,
+    toggle_page_bookmark, update_annotation, upsert_reading_state_for_file, AnnotationSearchHit,
+    AnnotationSemanticSearchContext, FileAnnotation, FileReadingState, NewFileAnnotation,
+    ReadingStatePatch, UpdateFileAnnotation,
 };
+use papero_core::db::repos::docs::get_file_viewer_info;
 use papero_core::extract::ink_ocr::{
     system_ink_ocr_status, transcribe_ink_strokes, transcribe_ink_with_custom_command,
     SystemInkOcrStatus,
@@ -20,10 +22,17 @@ use papero_core::metadata::io::write_bibtex_file_atomically;
 use papero_core::ml::{
     profile_is_ready, resolved_onnxruntime_path, ModelProfile, OnnxEmbedder, OnnxReranker,
 };
+use papero_core::viewer::pdf_export::{export_annotated_pdf_copy, AnnotatedPdfExportReport};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{Emitter, State};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InkBatchOcrReport {
+    pub total: usize,
+    pub transcribed: usize,
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct AnnotationUpdatedEvent {
@@ -47,6 +56,153 @@ fn emit_annotation_updated(state: &AppState, file_id: Option<i64>, blake3_hash: 
     }
 }
 
+async fn run_ink_ocr_for_annotation(
+    state: &Arc<AppState>,
+    file_id: Option<i64>,
+    ann: &FileAnnotation,
+) -> String {
+    if ann.kind != "ink" || ann.strokes.is_empty() {
+        return String::new();
+    }
+    let cfg = state.config.read().expect("config poisoned").clone();
+    let mode = cfg.ink_transcription_mode;
+    if mode == InkTranscriptionMode::Disabled {
+        return String::new();
+    }
+    let mut transcript = String::new();
+
+    if mode == InkTranscriptionMode::VisionLlm && cfg.llm_provider != LlmProvider::Disabled {
+        if let Some(img_url) = ann.image_data_url.clone() {
+            let doc_id_opt = if let Some(fid) = file_id {
+                let db = Arc::clone(&state.db);
+                tokio::task::spawn_blocking(move || {
+                    let r = db.reader();
+                    lookup_document_id_for_file(&r, fid).ok().flatten()
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            if let Some(doc_id) = doc_id_opt {
+                let key = if cfg.llm_provider.is_cloud() {
+                    cfg.llm_provider
+                        .keyring_account_key()
+                        .and_then(|acct| load_secret_key(acct).ok().flatten())
+                } else {
+                    None
+                };
+                match transcribe_handwritten_ink_with_llm(
+                    Some(&state.db),
+                    &cfg,
+                    key.as_ref(),
+                    doc_id,
+                    &img_url,
+                    None,
+                )
+                .await
+                {
+                    Ok(t) => transcript = t,
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "Vision LLM ink transcription unavailable; falling back to local OS OCR"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Custom external CLI OCR command (available on Linux/Ubuntu, macOS, and Windows)
+    if transcript.is_empty() && mode == InkTranscriptionMode::CustomCommand {
+        if let Some(cmd_tpl) = cfg
+            .ink_ocr_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        {
+            let db = Arc::clone(&state.db);
+            let strokes = ann.strokes.clone();
+            let page_ord = ann.page_ord;
+            if let Ok(Ok(t)) = tokio::task::spawn_blocking(move || {
+                let aspect = if let Some(fid) = file_id {
+                    let r = db.reader();
+                    lookup_page_aspect_for_file(&r, fid, page_ord)
+                } else {
+                    0.707
+                };
+                transcribe_ink_with_custom_command(&strokes, aspect, &cmd_tpl)
+            })
+            .await
+            {
+                transcript = t;
+            }
+        }
+    }
+
+    // Default `SystemOcr` or graceful fallback when `VisionLlm`/`CustomCommand` produced no text
+    if transcript.is_empty() {
+        let db = Arc::clone(&state.db);
+        let strokes = ann.strokes.clone();
+        let page_ord = ann.page_ord;
+        let lang = cfg.ui_language.clone();
+        let custom_fallback = cfg
+            .ink_ocr_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Ok(Ok(t)) = tokio::task::spawn_blocking(move || {
+            let aspect = if let Some(fid) = file_id {
+                let r = db.reader();
+                lookup_page_aspect_for_file(&r, fid, page_ord)
+            } else {
+                0.707
+            };
+            let sys = transcribe_ink_strokes(&strokes, aspect, &lang)?;
+            if !sys.is_empty() {
+                Ok(sys)
+            } else if let Some(cmd_tpl) = custom_fallback {
+                transcribe_ink_with_custom_command(&strokes, aspect, &cmd_tpl)
+            } else {
+                Ok(String::new())
+            }
+        })
+        .await
+        {
+            transcript = t;
+        }
+    }
+
+    transcript
+}
+
+async fn embed_annotation_if_ready(state: &Arc<AppState>, ann_id: i64) {
+    let cfg = state.config.read().expect("config poisoned").clone();
+    let profile = ModelProfile::from_str_lossy(&cfg.ml_profile);
+    let ort_ready = resolved_onnxruntime_path(cfg.onnxruntime_lib_path.as_deref()).is_some();
+    let models_ready = profile_is_ready(&state.paths.models_dir, profile);
+    if ort_ready && models_ready {
+        let st = Arc::clone(state);
+        let ort_lib = cfg.onnxruntime_lib_path.clone();
+        let threads = cfg.max_worker_threads.max(1);
+        let _ = tokio::task::spawn_blocking(move || {
+            let models_dir = st.paths.models_dir.clone();
+            let _ = embed_single_annotation(
+                &st.db,
+                ann_id,
+                profile,
+                st.embedder_slot.as_ref(),
+                || OnnxEmbedder::load_isolated(&models_dir, profile, ort_lib.as_deref(), threads),
+            );
+        })
+        .await;
+    }
+}
+
 /// Spawns a non-blocking background task to:
 /// 1. Transcribe handwritten ink strokes (OS native recognizer by default, or optional Vision LLM),
 /// 2. Compute & cache the local ONNX semantic embedding for the annotation (only when ML profile is ready),
@@ -58,126 +214,15 @@ fn spawn_annotation_postprocess(
     run_ink_ocr: bool,
 ) {
     tauri::async_runtime::spawn(async move {
-        let cfg = state.config.read().expect("config poisoned").clone();
         let mut transcript_updated = false;
 
         if run_ink_ocr && ann.kind == "ink" && !ann.strokes.is_empty() {
-            let mode = cfg.ink_transcription_mode;
-            let mut transcript = String::new();
-
-            if mode == InkTranscriptionMode::VisionLlm && cfg.llm_provider != LlmProvider::Disabled {
-                if let Some(img_url) = ann.image_data_url.clone() {
-                    let doc_id_opt = if let Some(fid) = file_id {
-                        let db = Arc::clone(&state.db);
-                        tokio::task::spawn_blocking(move || {
-                            let r = db.reader();
-                            lookup_document_id_for_file(&r, fid).ok().flatten()
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    } else {
-                        None
-                    };
-                    if let Some(doc_id) = doc_id_opt {
-                        let key = if cfg.llm_provider.is_cloud() {
-                            cfg.llm_provider
-                                .keyring_account_key()
-                                .and_then(|acct| load_secret_key(acct).ok().flatten())
-                        } else {
-                            None
-                        };
-                        match transcribe_handwritten_ink_with_llm(
-                            Some(&state.db),
-                            &cfg,
-                            key.as_ref(),
-                            doc_id,
-                            &img_url,
-                            None,
-                        )
-                        .await
-                        {
-                            Ok(t) => transcript = t,
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "Vision LLM ink transcription unavailable; falling back to local OS OCR"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Custom external CLI OCR command (available on Linux/Ubuntu, macOS, and Windows)
-            if transcript.is_empty() && mode == InkTranscriptionMode::CustomCommand {
-                if let Some(cmd_tpl) = cfg
-                    .ink_ocr_command
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                {
-                    let db = Arc::clone(&state.db);
-                    let strokes = ann.strokes.clone();
-                    let page_ord = ann.page_ord;
-                    if let Ok(Ok(t)) = tokio::task::spawn_blocking(move || {
-                        let aspect = if let Some(fid) = file_id {
-                            let r = db.reader();
-                            lookup_page_aspect_for_file(&r, fid, page_ord)
-                        } else {
-                            0.707
-                        };
-                        transcribe_ink_with_custom_command(&strokes, aspect, &cmd_tpl)
-                    })
-                    .await
-                    {
-                        transcript = t;
-                    }
-                }
-            }
-
-            // Default `SystemOcr` or graceful fallback when `VisionLlm`/`CustomCommand` produced no text
-            if transcript.is_empty() && mode != InkTranscriptionMode::Disabled {
-                let db = Arc::clone(&state.db);
-                let strokes = ann.strokes.clone();
-                let page_ord = ann.page_ord;
-                let lang = cfg.ui_language.clone();
-                let custom_fallback = cfg
-                    .ink_ocr_command
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                if let Ok(Ok(t)) = tokio::task::spawn_blocking(move || {
-                    let aspect = if let Some(fid) = file_id {
-                        let r = db.reader();
-                        lookup_page_aspect_for_file(&r, fid, page_ord)
-                    } else {
-                        0.707
-                    };
-                    let sys = transcribe_ink_strokes(&strokes, aspect, &lang)?;
-                    if !sys.is_empty() {
-                        Ok(sys)
-                    } else if let Some(cmd_tpl) = custom_fallback {
-                        // On Linux (no OS recognizer) or if OS recognizer returns empty, use configured CLI command
-                        transcribe_ink_with_custom_command(&strokes, aspect, &cmd_tpl)
-                    } else {
-                        Ok(String::new())
-                    }
-                })
-                .await
-                {
-                    transcript = t;
-                }
-            }
-
+            let transcript = run_ink_ocr_for_annotation(&state, file_id, &ann).await;
             if !transcript.is_empty() {
                 let db = Arc::clone(&state.db);
                 let ann_id = ann.id;
                 if let Ok(Ok(Some(_))) = tokio::task::spawn_blocking(move || {
                     let w = db.writer();
-                    // Verify annotation still exists and strokes haven't been cleared before writing
                     if get_annotation_by_id(&w, ann_id)?.is_some() {
                         set_annotation_ink_transcript(&w, ann_id, &transcript)
                     } else {
@@ -191,28 +236,7 @@ fn spawn_annotation_postprocess(
             }
         }
 
-        // Compute local ONNX embedding lazily ONLY if ONNX Runtime + active ML profile are ready
-        // AND the annotation still exists (and total count > 0).
-        let profile = ModelProfile::from_str_lossy(&cfg.ml_profile);
-        let ort_ready = resolved_onnxruntime_path(cfg.onnxruntime_lib_path.as_deref()).is_some();
-        let models_ready = profile_is_ready(&state.paths.models_dir, profile);
-        if ort_ready && models_ready {
-            let st = Arc::clone(&state);
-            let ann_id = ann.id;
-            let ort_lib = cfg.onnxruntime_lib_path.clone();
-            let threads = cfg.max_worker_threads.max(1);
-            let _ = tokio::task::spawn_blocking(move || {
-                let models_dir = st.paths.models_dir.clone();
-                let _ = embed_single_annotation(
-                    &st.db,
-                    ann_id,
-                    profile,
-                    st.embedder_slot.as_ref(),
-                    || OnnxEmbedder::load_isolated(&models_dir, profile, ort_lib.as_deref(), threads),
-                );
-            })
-            .await;
-        }
+        embed_annotation_if_ready(&state, ann.id).await;
 
         if transcript_updated {
             state.schedule_auto_backup();
@@ -470,4 +494,163 @@ pub async fn set_document_starred_cmd(
     .map_err(|e| e.to_string())??;
     state.schedule_auto_backup();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn export_annotated_pdf_cmd(
+    state: State<'_, Arc<AppState>>,
+    file_id: i64,
+    output_path: String,
+) -> Result<AnnotatedPdfExportReport, String> {
+    let out = output_path.trim().to_string();
+    if out.is_empty() {
+        return Err("Percorso di destinazione PDF mancante.".to_string());
+    }
+    let st = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        let info = {
+            let r = st.db.reader();
+            get_file_viewer_info(&r, file_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("file {file_id} not found"))?
+        };
+        if !info.format.eq_ignore_ascii_case("pdf") {
+            return Err("L'esportazione della copia annotata è supportata solo per file PDF.".to_string());
+        }
+        if !info.is_available {
+            return Err("Cartella sorgente non raggiungibile.".to_string());
+        }
+        let anns = {
+            let r = st.db.reader();
+            list_annotations_for_file(&r, file_id).map_err(|e| e.to_string())?
+        };
+        let roots = load_source_root_paths(&st);
+        let pdfium_path = st
+            .config
+            .read()
+            .expect("config poisoned")
+            .pdfium_lib_path
+            .clone();
+        export_annotated_pdf_copy(
+            Path::new(&info.abs_path),
+            Path::new(&out),
+            &anns,
+            &roots,
+            pdfium_path.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn retranscribe_ink_annotation_cmd(
+    state: State<'_, Arc<AppState>>,
+    annotation_id: i64,
+) -> Result<FileAnnotation, String> {
+    let st = Arc::clone(&state);
+    let (ann, file_id_opt) = tokio::task::spawn_blocking(move || -> Result<(FileAnnotation, Option<i64>), String> {
+        let r = st.db.reader();
+        let ann = get_annotation_by_id(&r, annotation_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("annotation {annotation_id} not found"))?;
+        let fid = lookup_file_id_for_hash(&r, &ann.blake3_hash).ok().flatten();
+        Ok((ann, fid))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if ann.kind != "ink" || ann.strokes.is_empty() {
+        return Ok(ann);
+    }
+
+    let st_arc = Arc::clone(&state);
+    let transcript = run_ink_ocr_for_annotation(&st_arc, file_id_opt, &ann).await;
+    if transcript.is_empty() {
+        return Ok(ann);
+    }
+
+    let db = Arc::clone(&state.db);
+    let updated = tokio::task::spawn_blocking(move || -> Result<FileAnnotation, String> {
+        let w = db.writer();
+        set_annotation_ink_transcript(&w, annotation_id, &transcript)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("annotation {annotation_id} not found"))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    embed_annotation_if_ready(&st_arc, updated.id).await;
+    state.schedule_auto_backup();
+    emit_annotation_updated(&state, file_id_opt, updated.blake3_hash.clone(), updated.id);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn retranscribe_all_ink_annotations_cmd(
+    state: State<'_, Arc<AppState>>,
+    only_empty: Option<bool>,
+) -> Result<InkBatchOcrReport, String> {
+    let only_empty = only_empty.unwrap_or(false);
+    let st_arc = Arc::clone(&state);
+    let items: Vec<(FileAnnotation, Option<i64>)> = {
+        let db = Arc::clone(&state.db);
+        tokio::task::spawn_blocking(move || -> Result<Vec<(FileAnnotation, Option<i64>)>, String> {
+            let r = db.reader();
+            let anns = list_all_ink_annotations(&r, only_empty).map_err(|e| e.to_string())?;
+            let mut out = Vec::with_capacity(anns.len());
+            for a in anns {
+                let fid = lookup_file_id_for_hash(&r, &a.blake3_hash).ok().flatten();
+                out.push((a, fid));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+
+    let total = items.len();
+    if total == 0 {
+        return Ok(InkBatchOcrReport {
+            total: 0,
+            transcribed: 0,
+        });
+    }
+
+    let mut transcribed = 0usize;
+    for (ann, file_id_opt) in items {
+        if ann.strokes.is_empty() {
+            continue;
+        }
+        let transcript = run_ink_ocr_for_annotation(&st_arc, file_id_opt, &ann).await;
+        if transcript.is_empty() {
+            continue;
+        }
+        let db = Arc::clone(&state.db);
+        let ann_id = ann.id;
+        let saved = tokio::task::spawn_blocking(move || -> Result<Option<FileAnnotation>, String> {
+            let w = db.writer();
+            if get_annotation_by_id(&w, ann_id)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                set_annotation_ink_transcript(&w, ann_id, &transcript).map_err(|e| e.to_string())
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if let Some(updated) = saved {
+            transcribed += 1;
+            embed_annotation_if_ready(&st_arc, updated.id).await;
+            emit_annotation_updated(&state, file_id_opt, updated.blake3_hash, updated.id);
+        }
+    }
+
+    if transcribed > 0 {
+        state.schedule_auto_backup();
+    }
+    Ok(InkBatchOcrReport { total, transcribed })
 }

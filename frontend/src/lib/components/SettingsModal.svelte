@@ -262,6 +262,8 @@
   let bibSyncMsg = $state('');
   let storageHealth = $state<StorageHealthReport | null>(null);
   let inkOcrStatus = $state<SystemInkOcrStatus | null>(null);
+  let inkOcrBatchBusy = $state(false);
+  let inkOcrBatchMsg = $state('');
   let maintBusy = $state(false);
   let maintMsg = $state('');
   let updateBusy = $state(false);
@@ -313,6 +315,34 @@
       maintMsg = String(e);
     } finally {
       maintBusy = false;
+    }
+  }
+
+  async function handleRetranscribeAllInk(onlyEmpty: boolean) {
+    inkOcrBatchBusy = true;
+    inkOcrBatchMsg = '';
+    try {
+      // Save current ink OCR engine / custom command first so batch uses what's shown
+      await onSaveSettings({
+        ...draft,
+        polite_email: emailInput.trim() || null,
+      });
+      const rep = await api.retranscribeAllInkAnnotations(onlyEmpty);
+      if (rep.total === 0) {
+        inkOcrBatchMsg =
+          lang === 'en'
+            ? 'No handwritten notes need transcription.'
+            : 'Nessuna nota a mano da trascrivere.';
+      } else {
+        inkOcrBatchMsg =
+          lang === 'en'
+            ? `Transcribed ${rep.transcribed} of ${rep.total} handwritten notes.`
+            : `Trascritte ${rep.transcribed} note a mano su ${rep.total}.`;
+      }
+    } catch (e) {
+      inkOcrBatchMsg = String(e);
+    } finally {
+      inkOcrBatchBusy = false;
     }
   }
 
@@ -1158,6 +1188,33 @@ python3 -c "import sys; from rapid_latex_ocr import LaTeXOCR; print(LaTeXOCR()(s
 tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                   </div>
                 </details>
+                <div class="row-actions" style="margin-top: 8px;">
+                  <button
+                    type="button"
+                    disabled={inkOcrBatchBusy}
+                    onclick={() => void handleRetranscribeAllInk(true)}
+                  >
+                    {inkOcrBatchBusy
+                      ? '…'
+                      : lang === 'en'
+                        ? 'Transcribe untranscribed notes'
+                        : 'Trascrivi note a mano mancanti'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={inkOcrBatchBusy}
+                    onclick={() => void handleRetranscribeAllInk(false)}
+                  >
+                    {inkOcrBatchBusy
+                      ? '…'
+                      : lang === 'en'
+                        ? 'Re-run OCR on all handwritten notes'
+                        : 'Ri-trascrivi tutte le note a mano'}
+                  </button>
+                </div>
+                {#if inkOcrBatchMsg}
+                  <div class="notice" style="margin-top: 6px;">{inkOcrBatchMsg}</div>
+                {/if}
               </div>
 
               <p class="hint">
@@ -1192,10 +1249,10 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                         (draft.bibtex_key_pattern = (e.currentTarget as HTMLSelectElement)
                           .value as BibtexKeyPattern)}
                     >
-                      <option value="mr_default">MR (predefinito)</option>
-                      <option value="author_year">CognomeAnno</option>
-                      <option value="author_year_word">CognomeAnnoParola</option>
-                      <option value="author_lower_year">cognomeanno</option>
+                      <option value="mr_default">{lang === 'en' ? 'MR (default)' : 'MR (predefinito)'}</option>
+                      <option value="author_year">{lang === 'en' ? 'AuthorYear' : 'CognomeAnno'}</option>
+                      <option value="author_year_word">{lang === 'en' ? 'AuthorYearWord' : 'CognomeAnnoParola'}</option>
+                      <option value="author_lower_year">{lang === 'en' ? 'authoryear' : 'cognomeanno'}</option>
                     </select>
                   </label>
                   <label>

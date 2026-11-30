@@ -6,25 +6,35 @@
 
   interface Props {
     lang?: Lang;
+    currentPage?: number;
+    format?: string;
     annotations: FileAnnotation[];
     onJump: (pageOrd: number, rects: NormalizedRect[]) => void;
+    onCreatePageNote?: (pageOrd: number, noteMarkdown: string, color: string) => Promise<void>;
     onUpdateNote: (
       id: number,
       noteMarkdown: string,
       color?: string,
       inkTranscript?: string | null
     ) => Promise<void>;
+    onRetranscribeInk?: (id: number) => Promise<void>;
     onDelete: (id: number) => Promise<void>;
     onExportMarkdown: () => Promise<void>;
+    onExportAnnotatedPdf?: () => Promise<void>;
   }
 
   let {
     lang = 'it',
+    currentPage = 1,
+    format = 'pdf',
     annotations,
     onJump,
+    onCreatePageNote,
     onUpdateNote,
+    onRetranscribeInk,
     onDelete,
     onExportMarkdown,
+    onExportAnnotatedPdf,
   }: Props = $props();
 
   let filterText = $state('');
@@ -33,6 +43,12 @@
   let draftTranscript = $state('');
   let draftColor = $state('yellow');
   let exporting = $state(false);
+  let exportingPdf = $state(false);
+  let ocrBusyId = $state<number | null>(null);
+  let creatingNote = $state(false);
+  let newNoteDraft = $state('');
+  let newNoteColor = $state('blue');
+  let savingNew = $state(false);
 
   $effect(() => {
     if (annotations.length === 0 && filterText) {
@@ -52,6 +68,7 @@
   });
 
   function startEdit(a: FileAnnotation) {
+    creatingNote = false;
     editingId = a.id;
     draftNote = a.note_markdown;
     draftTranscript = a.ink_transcript ?? '';
@@ -68,12 +85,44 @@
     editingId = null;
   }
 
+  async function saveNewNote() {
+    if (!onCreatePageNote || savingNew || !newNoteDraft.trim()) return;
+    savingNew = true;
+    try {
+      await onCreatePageNote(currentPage, newNoteDraft.trim(), newNoteColor);
+      newNoteDraft = '';
+      creatingNote = false;
+    } finally {
+      savingNew = false;
+    }
+  }
+
   async function triggerExport() {
     exporting = true;
     try {
       await onExportMarkdown();
     } finally {
       exporting = false;
+    }
+  }
+
+  async function triggerExportPdf() {
+    if (!onExportAnnotatedPdf || exportingPdf) return;
+    exportingPdf = true;
+    try {
+      await onExportAnnotatedPdf();
+    } finally {
+      exportingPdf = false;
+    }
+  }
+
+  async function triggerRetranscribe(id: number) {
+    if (!onRetranscribeInk || ocrBusyId !== null) return;
+    ocrBusyId = id;
+    try {
+      await onRetranscribeInk(id);
+    } finally {
+      ocrBusyId = null;
     }
   }
 
@@ -87,8 +136,22 @@
 </script>
 
 <div class="ann-pane">
-  {#if annotations.length > 0}
-    <div class="ann-head">
+  <div class="ann-head">
+    {#if onCreatePageNote}
+      <button
+        type="button"
+        class="add-note-btn"
+        class:active={creatingNote}
+        title={tr(lang, 'addTypedNoteTip')}
+        onclick={() => {
+          editingId = null;
+          creatingNote = !creatingNote;
+        }}
+      >
+        {tr(lang, 'addTypedNoteBtn')}
+      </button>
+    {/if}
+    {#if annotations.length > 0}
       <input
         type="search"
         class="ann-filter"
@@ -104,6 +167,71 @@
       >
         .md
       </button>
+      {#if format === 'pdf' && onExportAnnotatedPdf}
+        <button
+          type="button"
+          class="exp-btn"
+          disabled={exportingPdf}
+          title={tr(lang, 'exportAnnotatedPdfTip')}
+          onclick={triggerExportPdf}
+        >
+          {exportingPdf ? '…' : tr(lang, 'exportAnnotatedPdfBtn')}
+        </button>
+      {/if}
+    {/if}
+  </div>
+
+  {#if creatingNote && onCreatePageNote}
+    <div class="ann-card color-{newNoteColor} new-note-box">
+      <div class="ann-card-head">
+        <span class="ann-kind">{tr(lang, 'typedNoteComposerTitle')} · p. {currentPage}</span>
+      </div>
+      <div class="ann-editor">
+        <textarea
+          rows="3"
+          placeholder={tr(lang, 'snipNotePlaceholder')}
+          bind:value={newNoteDraft}
+          onkeydown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void saveNewNote();
+            } else if (e.key === 'Escape') {
+              creatingNote = false;
+            }
+          }}
+        ></textarea>
+        {#if newNoteDraft.includes('$') || newNoteDraft.includes('\\')}
+          <div class="ann-live-preview">
+            <MathMarkdown text={newNoteDraft} compact={true} />
+          </div>
+        {/if}
+        <div class="ann-edit-bar">
+          <div class="color-dots">
+            {#each ['blue', 'yellow', 'green', 'pink', 'red', 'ink'] as c}
+              <button
+                type="button"
+                class="cdot dot-{c}"
+                class:selected={newNoteColor === c}
+                aria-label={c}
+                onclick={() => (newNoteColor = c)}
+              ></button>
+            {/each}
+          </div>
+          <div class="edit-btns">
+            <button type="button" class="mini" onclick={() => (creatingNote = false)}>
+              {tr(lang, 'cancel')}
+            </button>
+            <button
+              type="button"
+              class="mini primary"
+              disabled={savingNew || !newNoteDraft.trim()}
+              onclick={() => void saveNewNote()}
+            >
+              {tr(lang, 'save')}
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   {/if}
 
@@ -127,6 +255,17 @@
               <span class="ann-pg">p. {a.page_ord}</span>
             </button>
             <div class="ann-card-actions">
+              {#if a.kind === 'ink' && onRetranscribeInk}
+                <button
+                  type="button"
+                  class="tiny-act"
+                  disabled={ocrBusyId === a.id}
+                  title={tr(lang, 'rerunInkOcrTip')}
+                  onclick={() => void triggerRetranscribe(a.id)}
+                >
+                  {ocrBusyId === a.id ? '…' : '↻'}
+                </button>
+              {/if}
               <button
                 type="button"
                 class="tiny-act"
@@ -187,10 +326,18 @@
                 rows="3"
                 placeholder={tr(lang, 'snipNotePlaceholder')}
                 bind:value={draftNote}
+                onkeydown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void saveEdit(a);
+                  } else if (e.key === 'Escape') {
+                    editingId = null;
+                  }
+                }}
               ></textarea>
               <div class="ann-edit-bar">
                 <div class="color-dots">
-                  {#each a.kind === 'ink' ? ['ink', 'red', 'blue', 'green', 'pink', 'yellow'] : ['yellow', 'green', 'blue', 'pink'] as c}
+                  {#each a.kind === 'ink' || a.kind === 'note' ? ['ink', 'red', 'blue', 'green', 'pink', 'yellow'] : ['yellow', 'green', 'blue', 'pink'] as c}
                     <button
                       type="button"
                       class="cdot dot-{c}"
@@ -250,6 +397,21 @@
     gap: 4px;
     align-items: center;
   }
+  .add-note-btn {
+    padding: 3px 7px;
+    font-size: 11px;
+    font-weight: 600;
+    border-radius: 5px;
+    border: 1px solid var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .add-note-btn.active {
+    background: var(--accent);
+    color: #ffffff;
+  }
   .ann-filter {
     flex: 1;
     min-width: 0;
@@ -266,6 +428,16 @@
     font-weight: 600;
     border-radius: 5px;
     flex-shrink: 0;
+  }
+  .new-note-box {
+    border-color: var(--accent);
+  }
+  .ann-live-preview {
+    padding: 4px 6px;
+    border-radius: 4px;
+    background: var(--bg-muted);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
   }
   .ann-empty {
     padding: 10px 4px;

@@ -203,7 +203,8 @@
     try {
       await onDownloadMlProfile(profile);
     } catch (e) {
-      mlActionError = `Errore download modello: ${e}`;
+      mlActionError =
+        lang === 'en' ? `Model download error: ${e}` : `Errore download modello: ${e}`;
     } finally {
       downloadingProfile = null;
     }
@@ -257,10 +258,14 @@
   <form class="search-form" onsubmit={submitSearch}>
     <select
       class="search-mode-select"
-      aria-label="Modalità di ricerca"
+      aria-label={lang === 'en' ? 'Search mode' : 'Modalità di ricerca'}
       title={searchMode === 'content'
-        ? 'Ricerca nel testo completo (BM25 + semantica ibrida)'
-        : 'Filtra per titolo, autore, anno, rivista, MSC'}
+        ? lang === 'en'
+          ? 'Full-text search (BM25 + hybrid semantics)'
+          : 'Ricerca nel testo completo (BM25 + semantica ibrida)'
+        : lang === 'en'
+          ? 'Filter by title, author, year, journal, MSC'
+          : 'Filtra per titolo, autore, anno, rivista, MSC'}
       value={searchMode}
       onchange={(e) => {
         if (metaDebounceTimer) {
@@ -470,8 +475,20 @@
         <button
           type="button"
           class="icon-btn"
-          data-tip={paused ? 'Riprendi scansione' : 'Metti in pausa'}
-          aria-label={paused ? 'Riprendi scansione' : 'Metti in pausa'}
+          data-tip={paused
+            ? lang === 'en'
+              ? 'Resume scan'
+              : 'Riprendi scansione'
+            : lang === 'en'
+              ? 'Pause scan'
+              : 'Metti in pausa'}
+          aria-label={paused
+            ? lang === 'en'
+              ? 'Resume scan'
+              : 'Riprendi scansione'
+            : lang === 'en'
+              ? 'Pause scan'
+              : 'Metti in pausa'}
           onclick={() => {
             paused = !paused;
             onControlRescan(paused ? 'pause' : 'resume');
@@ -491,8 +508,8 @@
         <button
           type="button"
           class="icon-btn danger-hover"
-          data-tip="Annulla scansione"
-          aria-label="Annulla scansione"
+          data-tip={lang === 'en' ? 'Cancel scan' : 'Annulla scansione'}
+          aria-label={lang === 'en' ? 'Cancel scan' : 'Annulla scansione'}
           onclick={() => onControlRescan('cancel')}
         >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">

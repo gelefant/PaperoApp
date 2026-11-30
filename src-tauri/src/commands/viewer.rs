@@ -1,5 +1,8 @@
 use crate::state::{read_file_range_at, AppState, ViewerFileError};
-use papero_core::db::repos::docs::{get_file_location, get_file_viewer_info, FileViewerInfo};
+use papero_core::db::repos::docs::{
+    get_file_location, get_file_viewer_info, list_file_statements, FileStatementItem,
+    FileViewerInfo,
+};
 use papero_core::extract::djvu::{
     extract_djvu_single_page_spans, probe_djvu_page_count_and_outline,
 };
@@ -204,6 +207,20 @@ pub async fn reveal_file_in_folder(
 #[tauri::command]
 pub fn list_external_presets() -> Vec<ExternalReaderPreset> {
     external_reader_presets()
+}
+
+#[tauri::command]
+pub async fn list_file_statements_cmd(
+    state: State<'_, Arc<AppState>>,
+    file_id: i64,
+) -> Result<Vec<FileStatementItem>, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let r = db.reader();
+        list_file_statements(&r, file_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

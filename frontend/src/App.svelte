@@ -58,11 +58,7 @@
   import UnifiedViewer from './lib/components/UnifiedViewer.svelte';
   import ContextMenu, { type ContextTarget } from './lib/components/ContextMenu.svelte';
   import RightInspector from './lib/components/RightInspector.svelte';
-  import DuplicatesView from './lib/components/DuplicatesView.svelte';
-  import FirstRunWizard from './lib/components/FirstRunWizard.svelte';
-  import SettingsModal from './lib/components/SettingsModal.svelte';
   import CommandPalette, { type PaletteAction } from './lib/components/CommandPalette.svelte';
-  import SuggestedClassicsModal from './lib/components/SuggestedClassicsModal.svelte';
 
   // Check if launched as a detached viewer window (`?viewerFileId=...&page=...`)
   const urlParams = new URLSearchParams(window.location.search);
@@ -123,6 +119,7 @@
   let statementKindGroup = $state<string>('all');
   let commandPaletteOpen = $state(false);
   let classicsModalOpen = $state(false);
+  let collectionGraphModal = $state<CollectionView | null>(null);
   let collectionBibModal = $state<CollectionView | null>(null);
   let collectionBibBusy = $state(false);
   let collectionBibErr = $state('');
@@ -340,26 +337,28 @@
     }
     if (metaFilter.collection_id) {
       const col = collections.find((c) => c.id === metaFilter.collection_id);
-      chips.push(col ? col.name : `Collezione #${metaFilter.collection_id}`);
+      chips.push(
+        col ? col.name : `${lang === 'en' ? 'Collection' : 'Collezione'} #${metaFilter.collection_id}`
+      );
     }
     if (metaFilter.root_id) {
       const rt = roots.find((r) => r.id === metaFilter.root_id);
-      chips.push(rt ? rt.label : 'Cartella');
+      chips.push(rt ? rt.label : lang === 'en' ? 'Folder' : 'Cartella');
     }
-    if (metaFilter.author) chips.push(`Autore: ${metaFilter.author}`);
+    if (metaFilter.author) chips.push(`${lang === 'en' ? 'Author' : 'Autore'}: ${metaFilter.author}`);
     if (metaFilter.year_from || metaFilter.year_to) {
       chips.push(`${metaFilter.year_from ?? '…'}–${metaFilter.year_to ?? '…'}`);
     }
     if (metaFilter.reading_status) {
       chips.push(
         metaFilter.reading_status === 'reading'
-          ? 'In lettura'
+          ? tr(lang, 'statusReading')
           : metaFilter.reading_status === 'read'
-            ? 'Letto'
-            : 'Da leggere'
+            ? tr(lang, 'statusRead')
+            : tr(lang, 'statusUnread')
       );
     }
-    if (metaFilter.starred_only) chips.push('★ Preferiti');
+    if (metaFilter.starred_only) chips.push(lang === 'en' ? '★ Starred' : '★ Preferiti');
     return chips;
   });
 
@@ -926,7 +925,10 @@
 
   async function handleBatchAddTag(docIds: number[], tagName: string) {
     const n = await api.batchAddTag(docIds, tagName);
-    scanStatusText = `Tag #${tagName} aggiunto a ${n} documenti.`;
+    scanStatusText =
+      lang === 'en'
+        ? `Added tag #${tagName} to ${n} document(s).`
+        : `Tag #${tagName} aggiunto a ${n} documenti.`;
     await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
     if (selectedDocId !== null && docIds.includes(selectedDocId)) {
       await loadInspectorMetadata(selectedDocId);
@@ -935,7 +937,10 @@
 
   async function handleBatchRemoveTag(docIds: number[], tagName: string) {
     const n = await api.batchRemoveTag(docIds, tagName);
-    scanStatusText = `Tag #${tagName} rimosso da ${n} documenti.`;
+    scanStatusText =
+      lang === 'en'
+        ? `Removed tag #${tagName} from ${n} document(s).`
+        : `Tag #${tagName} rimosso da ${n} documenti.`;
     await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
     if (selectedDocId !== null && docIds.includes(selectedDocId)) {
       await loadInspectorMetadata(selectedDocId);
@@ -945,8 +950,12 @@
   async function handleBatchSetVerified(docIds: number[], verified: boolean) {
     const n = await api.batchSetVerified(docIds, verified);
     scanStatusText = verified
-      ? `${n} documenti segnati come verificati ✓.`
-      : `Verifica rimossa da ${n} documenti.`;
+      ? lang === 'en'
+        ? `Marked ${n} document(s) as verified ✓.`
+        : `${n} documenti segnati come verificati ✓.`
+      : lang === 'en'
+        ? `Removed verification from ${n} document(s).`
+        : `Verifica rimossa da ${n} documenti.`;
     await refreshDocuments(true);
     if (selectedDocId !== null && docIds.includes(selectedDocId)) {
       await loadInspectorMetadata(selectedDocId);
@@ -956,7 +965,10 @@
   async function handleBatchAddToCollection(collectionId: number, docIds: number[]) {
     const n = await api.addDocsToCollection(collectionId, docIds);
     const col = collections.find((c) => c.id === collectionId);
-    scanStatusText = `Aggiunti ${n} documenti alla collezione «${col?.name ?? collectionId}».`;
+    scanStatusText =
+      lang === 'en'
+        ? `Added ${n} document(s) to collection "${col?.name ?? collectionId}".`
+        : `Aggiunti ${n} documenti alla collezione «${col?.name ?? collectionId}».`;
     await refreshTaxonomy();
     if (selectedDocId !== null && docIds.includes(selectedDocId)) {
       await loadInspectorMetadata(selectedDocId);
@@ -965,31 +977,43 @@
 
   async function handleBatchExportBibtex(docIds: number[]) {
     const outPath = await saveFileDialog({
-      defaultPath: 'papero_selezionati.bib',
+      defaultPath: lang === 'en' ? 'papero_selected.bib' : 'papero_selezionati.bib',
       filters: [{ name: 'BibTeX', extensions: ['bib'] }],
     });
     if (!outPath) return;
     await api.exportBibtexMany(docIds, outPath);
-    scanStatusText = `Esportati ${docIds.length} record BibTeX in ${outPath}`;
+    scanStatusText =
+      lang === 'en'
+        ? `Exported ${docIds.length} BibTeX records to ${outPath}`
+        : `Esportati ${docIds.length} record BibTeX in ${outPath}`;
   }
 
   async function handleBatchExportCsv(docIds: number[]) {
     const outPath = await saveFileDialog({
-      defaultPath: 'papero_selezionati.csv',
+      defaultPath: lang === 'en' ? 'papero_selected.csv' : 'papero_selezionati.csv',
       filters: [{ name: 'CSV', extensions: ['csv'] }],
     });
     if (!outPath) return;
     await api.exportCsvMany(docIds, outPath);
-    scanStatusText = `Esportati ${docIds.length} record CSV in ${outPath}`;
+    scanStatusText =
+      lang === 'en'
+        ? `Exported ${docIds.length} CSV records to ${outPath}`
+        : `Esportati ${docIds.length} record CSV in ${outPath}`;
   }
 
   async function handleBatchEnqueueOcr(docIds: number[]) {
     const queued = await api.batchEnqueueOcr(docIds);
     if (queued === 0) {
-      scanStatusText = 'Nessun file da accodare per OCR nella selezione.';
+      scanStatusText =
+        lang === 'en'
+          ? 'No scanned files to queue for OCR in this selection.'
+          : 'Nessun file da accodare per OCR nella selezione.';
       return;
     }
-    scanStatusText = `${queued} file accodati per OCR. Avvio elaborazione…`;
+    scanStatusText =
+      lang === 'en'
+        ? `Queued ${queued} file(s) for OCR. Starting…`
+        : `${queued} file accodati per OCR. Avvio elaborazione…`;
     await handleRunPendingOcr();
   }
 
@@ -997,10 +1021,13 @@
     knnBusy = true;
     try {
       const rep = await api.runKnnMscProposals(7);
-      scanStatusText = `k-NN MSC: ${rep.proposed_count} proposte create (su ${rep.unlabeled_docs} senza MSC, ${rep.labeled_docs} confermati).`;
+      scanStatusText =
+        lang === 'en'
+          ? `k-NN MSC: created ${rep.proposed_count} proposal(s) (${rep.unlabeled_docs} unlabeled, ${rep.labeled_docs} confirmed).`
+          : `k-NN MSC: ${rep.proposed_count} proposte create (su ${rep.unlabeled_docs} senza MSC, ${rep.labeled_docs} confermati).`;
       await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
     } catch (e) {
-      scanStatusText = `Errore k-NN MSC: ${String(e)}`;
+      scanStatusText = `${lang === 'en' ? 'k-NN MSC error' : 'Errore k-NN MSC'}: ${String(e)}`;
     } finally {
       knnBusy = false;
     }
@@ -1026,10 +1053,13 @@
     clusteringBusy = true;
     try {
       const rep = await api.runTopicClustering(null);
-      scanStatusText = `Gruppi tematici: ${rep.clusters_created} cluster su ${rep.documents_clustered} documenti (silhouette ${rep.silhouette_score.toFixed(2)}).`;
+      scanStatusText =
+        lang === 'en'
+          ? `Topic clusters: ${rep.clusters_created} cluster(s) across ${rep.documents_clustered} document(s) (silhouette ${rep.silhouette_score.toFixed(2)}).`
+          : `Gruppi tematici: ${rep.clusters_created} cluster su ${rep.documents_clustered} documenti (silhouette ${rep.silhouette_score.toFixed(2)}).`;
       await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
     } catch (e) {
-      scanStatusText = `Errore clustering: ${String(e)}`;
+      scanStatusText = `${lang === 'en' ? 'Clustering error' : 'Errore clustering'}: ${String(e)}`;
     } finally {
       clusteringBusy = false;
     }
@@ -1140,31 +1170,47 @@
   }
 
   async function handleRunOcrForFile(fileId: number) {
-    scanStatusText = `OCR in corso su file #${fileId}…`;
+    scanStatusText = lang === 'en' ? `Running OCR on file #${fileId}…` : `OCR in corso su file #${fileId}…`;
     try {
       const rep = await api.runOcrForFile(fileId, (ev) => {
-        scanStatusText = `OCR file #${ev.file_id}: pagina ${ev.page_ord}/${ev.total_pages}…`;
+        scanStatusText =
+          lang === 'en'
+            ? `OCR file #${ev.file_id}: page ${ev.page_ord}/${ev.total_pages}…`
+            : `OCR file #${ev.file_id}: pagina ${ev.page_ord}/${ev.total_pages}…`;
       });
-      scanStatusText = `OCR completato (${rep.languages_used}): ${rep.pages_processed} pagine, ${rep.passages_indexed} passaggi indicizzati.`;
+      scanStatusText =
+        lang === 'en'
+          ? `OCR completed (${rep.languages_used}): ${rep.pages_processed} pages, ${rep.passages_indexed} passages indexed.`
+          : `OCR completato (${rep.languages_used}): ${rep.pages_processed} pagine, ${rep.passages_indexed} passaggi indicizzati.`;
       await refreshLibrary();
     } catch (e) {
-      scanStatusText = `Errore OCR: ${e}`;
+      scanStatusText = `${lang === 'en' ? 'OCR error' : 'Errore OCR'}: ${e}`;
     }
   }
 
   async function handleRunPendingOcr() {
-    scanStatusText = 'Avvio OCR su file scansionati senza livello di testo…';
+    scanStatusText =
+      lang === 'en'
+        ? 'Starting OCR on scanned files without a text layer…'
+        : 'Avvio OCR su file scansionati senza livello di testo…';
     try {
       const reports = await api.runPendingOcr((ev) => {
-        scanStatusText = `OCR file #${ev.file_id}: pagina ${ev.page_ord}/${ev.total_pages}…`;
+        scanStatusText =
+          lang === 'en'
+            ? `OCR file #${ev.file_id}: page ${ev.page_ord}/${ev.total_pages}…`
+            : `OCR file #${ev.file_id}: pagina ${ev.page_ord}/${ev.total_pages}…`;
       });
       scanStatusText =
         reports.length === 0
-          ? 'Nessun file scansionato in attesa di OCR.'
-          : `OCR batch completato su ${reports.length} file.`;
+          ? lang === 'en'
+            ? 'No scanned files pending OCR.'
+            : 'Nessun file scansionato in attesa di OCR.'
+          : lang === 'en'
+            ? `Batch OCR completed on ${reports.length} file(s).`
+            : `OCR batch completato su ${reports.length} file.`;
       await refreshLibrary();
     } catch (e) {
-      scanStatusText = `Errore OCR: ${e}`;
+      scanStatusText = `${lang === 'en' ? 'OCR error' : 'Errore OCR'}: ${e}`;
     }
   }
 
@@ -1175,7 +1221,10 @@
     });
     mlStatus = updated;
     if (updated.profiles.find((p) => p.profile === profile)?.ready) {
-      scanStatusText = `Modelli ${profile} scaricati e verificati (SHA-256). Indicizzazione vettoriale avviata in background.`;
+      scanStatusText =
+        lang === 'en'
+          ? `Downloaded & verified ${profile} models (SHA-256). Background vector indexing started.`
+          : `Modelli ${profile} scaricati e verificati (SHA-256). Indicizzazione vettoriale avviata in background.`;
       void refreshEmbedProgress();
     }
   }
@@ -1186,7 +1235,10 @@
 
   async function handleImportAltFormula(fileId: number, markdownText: string) {
     const rep = await api.importAltFormulaText(fileId, markdownText);
-    scanStatusText = `Importati ${rep.passages_inserted} passaggi LaTeX in cache (${rep.pages_parsed} pagine).`;
+    scanStatusText =
+      lang === 'en'
+        ? `Imported ${rep.passages_inserted} LaTeX passages into local cache (${rep.pages_parsed} pages).`
+        : `Importati ${rep.passages_inserted} passaggi LaTeX in cache (${rep.pages_parsed} pagine).`;
   }
 
   onMount(async () => {
@@ -1314,20 +1366,26 @@
 
   async function handleRescan() {
     scanning = true;
-    scanStatusText = 'Avvio scansione cartelle…';
+    scanStatusText = lang === 'en' ? 'Scanning source folders…' : 'Avvio scansione cartelle…';
     try {
       await api.triggerRescan((ev: ScanProgressEvent) => {
         if (ev.stage === 'scan_done') {
           const s = ev.summary;
-          scanStatusText = `Scansione: ${s.cnt_new} nuovi, ${s.cnt_unchanged} invariati, ${s.cnt_moved_renamed} spostati, ${s.cnt_modified} modificati, ${s.cnt_removed} rimossi. Estrazione testo…`;
+          scanStatusText =
+            lang === 'en'
+              ? `Scan: ${s.cnt_new} new, ${s.cnt_unchanged} unchanged, ${s.cnt_moved_renamed} moved, ${s.cnt_modified} modified, ${s.cnt_removed} removed. Extracting text…`
+              : `Scansione: ${s.cnt_new} nuovi, ${s.cnt_unchanged} invariati, ${s.cnt_moved_renamed} spostati, ${s.cnt_modified} modificati, ${s.cnt_removed} rimossi. Estrazione testo…`;
         } else if (ev.stage === 'indexing_done') {
           const r = ev.report;
-          scanStatusText = `Indicizzazione completata: ${r.succeeded} file (${r.passages_indexed} passaggi BM25), ${r.failed} errori.`;
+          scanStatusText =
+            lang === 'en'
+              ? `Indexing complete: ${r.succeeded} file(s) (${r.passages_indexed} BM25 passages), ${r.failed} errors.`
+              : `Indicizzazione completata: ${r.succeeded} file (${r.passages_indexed} passaggi BM25), ${r.failed} errori.`;
         }
       });
       await refreshLibrary();
     } catch (e) {
-      scanStatusText = `Errore scansione: ${e}`;
+      scanStatusText = `${lang === 'en' ? 'Scan error' : 'Errore scansione'}: ${e}`;
     } finally {
       scanning = false;
     }
@@ -1921,6 +1979,7 @@
 
     if (e.key === 'Escape') {
       if (commandPaletteOpen) commandPaletteOpen = false;
+      else if (collectionGraphModal) collectionGraphModal = null;
       else if (classicsModalOpen) classicsModalOpen = false;
       else if (collectionBibModal) collectionBibModal = null;
       else if (pendingDocSwitch) pendingDocSwitch = null;
@@ -1993,7 +2052,7 @@
   function handleCancelSingleMetadata() {
     singleFetchSeq++;
     fetchingMeta = false;
-    fetchStatusMsg = 'Ricerca online interrotta.';
+    fetchStatusMsg = lang === 'en' ? 'Online lookup cancelled.' : 'Ricerca online interrotta.';
     void api.cancelSingleMetadata();
   }
 
@@ -2092,7 +2151,10 @@
   ) {
     const reqSeq = ++singleFetchSeq;
     fetchingMeta = true;
-    fetchStatusMsg = `Ricerca guidata secondo priorità (${formatActivePriorityChain(settings)})…`;
+    fetchStatusMsg =
+      lang === 'en'
+        ? `Guided lookup by priority (${formatActivePriorityChain(settings)})…`
+        : `Ricerca guidata secondo priorità (${formatActivePriorityChain(settings)})…`;
     try {
       const res = await api.saveAndFetchDocumentMetadata(
         edit,
@@ -2104,27 +2166,47 @@
       selectedMeta = res.metadata;
       const outcome = res.outcome;
       if (outcome.status === 'cancelled') {
-        fetchStatusMsg = 'Ricerca online interrotta.';
+        fetchStatusMsg = lang === 'en' ? 'Online lookup cancelled.' : 'Ricerca online interrotta.';
         return outcome;
       }
       if (outcome.status === 'updated') {
+        const src = outcome.source ?? (lang === 'en' ? 'external source' : 'fonte esterna');
         fetchStatusMsg = overwriteQueryFields
-          ? `Metadati (inclusi titolo e autori ufficiali) aggiornati da ${outcome.source ?? 'fonte esterna'}.`
-          : `Metadati completati da ${outcome.source ?? 'fonte esterna'} (campi bloccati preservati).`;
+          ? lang === 'en'
+            ? `Metadata (including official Title & Authors) updated from ${src}.`
+            : `Metadati (inclusi titolo e autori ufficiali) aggiornati da ${src}.`
+          : lang === 'en'
+            ? `Metadata completed from ${src} (locked fields preserved).`
+            : `Metadati completati da ${src} (campi bloccati preservati).`;
       } else if (outcome.status === 'verified_locked') {
-        fetchStatusMsg = 'Metadati confermati e protetti: rimuovi la spunta ✓ prima di avviare una ricerca online.';
+        fetchStatusMsg =
+          lang === 'en'
+            ? 'Metadata verified & locked: uncheck ✓ before starting an online lookup.'
+            : 'Metadati confermati e protetti: rimuovi la spunta ✓ prima di avviare una ricerca online.';
       } else if (outcome.status === 'candidates_found') {
-        fetchStatusMsg = `Trovati ${outcome.candidates_count} candidati da confermare qui sotto.`;
+        fetchStatusMsg =
+          lang === 'en'
+            ? `Found ${outcome.candidates_count} candidate(s) to confirm below.`
+            : `Trovati ${outcome.candidates_count} candidati da confermare qui sotto.`;
       } else if (outcome.status === 'offline_only') {
-        fetchStatusMsg = 'Modalità offline attiva: modifiche salvate localmente, nessuna richiesta di rete inviata.';
+        fetchStatusMsg =
+          lang === 'en'
+            ? 'Offline mode active: edits saved locally, no network requests sent.'
+            : 'Modalità offline attiva: modifiche salvate localmente, nessuna richiesta di rete inviata.';
       } else {
-        fetchStatusMsg = 'Nessuna corrispondenza trovata con i campi inseriti. Prova ad aggiungere o precisare Titolo/Autore.';
+        fetchStatusMsg =
+          lang === 'en'
+            ? 'No match found for the entered fields. Try adding or refining Title/Author.'
+            : 'Nessuna corrispondenza trovata con i campi inseriti. Prova ad aggiungere o precisare Titolo/Autore.';
       }
       void Promise.all([refreshDocuments(true), refreshTaxonomy(), refreshLlmPreview()]);
       return outcome;
     } catch (e) {
       if (reqSeq === singleFetchSeq) {
-        fetchStatusMsg = `Errore ricerca guidata metadati: ${e}`;
+        fetchStatusMsg =
+          lang === 'en'
+            ? `Guided metadata lookup error: ${e}`
+            : `Errore ricerca guidata metadati: ${e}`;
       }
     } finally {
       if (reqSeq === singleFetchSeq) {
@@ -2136,25 +2218,44 @@
   async function handleFetchDocMetadata(documentId: number) {
     const reqSeq = ++singleFetchSeq;
     fetchingMeta = true;
-    fetchStatusMsg = `Ricerca metadati secondo priorità (${formatActivePriorityChain(settings)})…`;
+    fetchStatusMsg =
+      lang === 'en'
+        ? `Fetching metadata by priority (${formatActivePriorityChain(settings)})…`
+        : `Ricerca metadati secondo priorità (${formatActivePriorityChain(settings)})…`;
     try {
       const outcome = await api.fetchDocumentMetadata(documentId);
       if (reqSeq !== singleFetchSeq) return;
       if (outcome.status === 'cancelled') {
-        fetchStatusMsg = 'Ricerca online interrotta.';
+        fetchStatusMsg = lang === 'en' ? 'Online lookup cancelled.' : 'Ricerca online interrotta.';
         return outcome;
       }
       let msg = '';
       if (outcome.status === 'updated') {
-        msg = `Metadati aggiornati da ${outcome.source ?? 'fonte esterna'}.`;
+        const src = outcome.source ?? (lang === 'en' ? 'external source' : 'fonte esterna');
+        msg =
+          lang === 'en'
+            ? `Metadata updated from ${src}.`
+            : `Metadati aggiornati da ${src}.`;
       } else if (outcome.status === 'verified_locked') {
-        msg = 'Metadati confermati e protetti: rimuovi la spunta ✓ prima di avviare una ricerca automatica.';
+        msg =
+          lang === 'en'
+            ? 'Metadata verified & locked: uncheck ✓ before automatic lookup.'
+            : 'Metadati confermati e protetti: rimuovi la spunta ✓ prima di avviare una ricerca automatica.';
       } else if (outcome.status === 'candidates_found') {
-        msg = `Trovati ${outcome.candidates_count} candidati ambigui da confermare.`;
+        msg =
+          lang === 'en'
+            ? `Found ${outcome.candidates_count} ambiguous candidate(s) to confirm.`
+            : `Trovati ${outcome.candidates_count} candidati ambigui da confermare.`;
       } else if (outcome.status === 'offline_only') {
-        msg = 'Modalità offline attiva: nessuna richiesta di rete inviata.';
+        msg =
+          lang === 'en'
+            ? 'Offline mode active: no network requests sent.'
+            : 'Modalità offline attiva: nessuna richiesta di rete inviata.';
       } else {
-        msg = 'Nessun risultato migliore trovato nelle fonti abilitate.';
+        msg =
+          lang === 'en'
+            ? 'No better match found in enabled sources.'
+            : 'Nessun risultato migliore trovato nelle fonti abilitate.';
       }
       const latestMeta = await api.getDocumentMetadata(documentId);
       if (reqSeq !== singleFetchSeq) return;
@@ -2164,7 +2265,8 @@
       return outcome;
     } catch (e) {
       if (reqSeq === singleFetchSeq) {
-        fetchStatusMsg = `Errore ricerca metadati: ${e}`;
+        fetchStatusMsg =
+          lang === 'en' ? `Metadata lookup error: ${e}` : `Errore ricerca metadati: ${e}`;
       }
     } finally {
       if (reqSeq === singleFetchSeq) {
@@ -2234,7 +2336,8 @@
     overwriteQueryFields = true
   ) {
     selectedMeta = await api.confirmCandidate(documentId, candidateId, overwriteQueryFields);
-    fetchStatusMsg = 'Candidato confermato e applicato.';
+    fetchStatusMsg =
+      lang === 'en' ? 'Candidate confirmed and applied.' : 'Candidato confermato e applicato.';
     await Promise.all([refreshDocuments(true), refreshDuplicates(), refreshTaxonomy()]);
   }
 
@@ -2256,9 +2359,12 @@
       const outPath = await saveFileDialog({ defaultPath, filters: [filter] });
       if (!outPath) return;
       await exportFn(docIds, outPath);
-      scanStatusText = `Esportati ${docIds.length} record ${label} in ${outPath}`;
+      scanStatusText =
+        lang === 'en'
+          ? `Exported ${docIds.length} ${label} records to ${outPath}`
+          : `Esportati ${docIds.length} record ${label} in ${outPath}`;
     } catch (e) {
-      scanStatusText = `Errore esportazione ${label}: ${String(e)}`;
+      scanStatusText = `${lang === 'en' ? `Export ${label} error` : `Errore esportazione ${label}`}: ${String(e)}`;
     }
   }
 
@@ -2293,10 +2399,13 @@
         format: fmt,
         targetDocumentId: selectedDocId,
       });
-      scanStatusText = `Importati: ${report.matched_documents}/${report.total_entries} voci abbinate.`;
+      scanStatusText =
+        lang === 'en'
+          ? `Imported: ${report.matched_documents}/${report.total_entries} entries matched.`
+          : `Importati: ${report.matched_documents}/${report.total_entries} voci abbinate.`;
       await refreshLibrary();
     } catch (e) {
-      scanStatusText = `Errore importazione metadati: ${String(e)}`;
+      scanStatusText = `${lang === 'en' ? 'Metadata import error' : 'Errore importazione metadati'}: ${String(e)}`;
     }
   }
 
@@ -2499,6 +2608,7 @@
             onReorderCollections={handleReorderCollections}
             onConfigureCollectionBibSync={handleConfigureCollectionBibSync}
             onSyncCollectionBibNow={handleSyncCollectionBibNow}
+            onOpenCollectionGraph={(col) => (collectionGraphModal = col)}
             onSaveCurrentView={handleSaveCurrentView}
             onApplySavedSearch={handleApplySavedSearch}
             onDeleteSavedSearch={handleDeleteSavedSearch}
@@ -2543,21 +2653,23 @@
                   onExitNotesScope={() => handleToggleNotesScope(false)}
                 />
               {:else if activeLeftView === 'duplicates'}
-                <DuplicatesView
-                  {lang}
-                  groups={duplicateGroups}
-                  {scanningDedup}
-                  onRunDedup={handleRunDedup}
-                  onMerge={handleMergeDuplicates}
-                  onResolve={handleResolveDuplicate}
-                  onOpenSideBySide={handleOpenSideBySide}
-                  onOpenMember={(m) => {
-                    requestSelectDocument(m.document_id, () => {
-                      openInViewer(m.file_id, m.title, m.format, 1);
-                    });
-                  }}
-                  onRevealFile={(fid) => void runRevealFileInFolder(fid)}
-                />
+                {#await import('./lib/components/DuplicatesView.svelte') then { default: DuplicatesViewComp }}
+                  <DuplicatesViewComp
+                    {lang}
+                    groups={duplicateGroups}
+                    {scanningDedup}
+                    onRunDedup={handleRunDedup}
+                    onMerge={handleMergeDuplicates}
+                    onResolve={handleResolveDuplicate}
+                    onOpenSideBySide={handleOpenSideBySide}
+                    onOpenMember={(m) => {
+                      requestSelectDocument(m.document_id, () => {
+                        openInViewer(m.file_id, m.title, m.format, 1);
+                      });
+                    }}
+                    onRevealFile={(fid) => void runRevealFileInFolder(fid)}
+                  />
+                {/await}
               {:else if displayedSearchResults !== null}
                 <ContentResults
                   {lang}
@@ -2797,16 +2909,45 @@
       onClose={() => (commandPaletteOpen = false)}
     />
 
-    <SuggestedClassicsModal
-      open={classicsModalOpen}
-      {lang}
-      onSelectLibraryDoc={(docId) => {
-        layout.inspectorOpen = true;
-        requestSelectDocument(docId);
-      }}
-      onStatusMessage={(msg) => (scanStatusText = msg)}
-      onClose={() => (classicsModalOpen = false)}
-    />
+    {#if classicsModalOpen}
+      {#await import('./lib/components/SuggestedClassicsModal.svelte') then { default: SuggestedClassicsModalComp }}
+        <SuggestedClassicsModalComp
+          open={classicsModalOpen}
+          {lang}
+          onSelectLibraryDoc={(docId) => {
+            layout.inspectorOpen = true;
+            requestSelectDocument(docId);
+          }}
+          onStatusMessage={(msg) => (scanStatusText = msg)}
+          onClose={() => (classicsModalOpen = false)}
+        />
+      {/await}
+    {/if}
+
+    {#if collectionGraphModal}
+      {#await import('./lib/components/CollectionCitationGraphModal.svelte') then { default: CollectionCitationGraphModalComp }}
+        <CollectionCitationGraphModalComp
+          {lang}
+          collectionId={collectionGraphModal.id}
+          collectionName={collectionGraphModal.name}
+          onClose={() => (collectionGraphModal = null)}
+          onOpenDocument={(fid, docId, split = false) => {
+            const doc = catalogStats.byDocId.get(docId);
+            handleOpenLibraryDocFromCite(
+              {
+                document_id: docId,
+                file_id: fid,
+                title: doc?.title ?? `Doc #${docId}`,
+                authors_summary: doc?.authors_summary ?? '',
+                year: doc?.year ?? null,
+                source: 'graph',
+              },
+              split
+            );
+          }}
+        />
+      {/await}
+    {/if}
 
     {#if collectionBibModal}
       <div
@@ -2880,64 +3021,72 @@
     {/if}
 
     {#if settings}
-      <FirstRunWizard
-        open={wizardOpen}
-        {settings}
-        {roots}
-        {mlStatus}
-        {mlDownloadProgress}
-        onAddFolder={handleAddFolder}
-        onRestoreBackup={handleRestoreBackup}
-        {backupBusy}
-        {backupNotice}
-        {backupError}
-        onDownloadMlProfile={handleDownloadMlProfile}
-        onSaveSettings={handleSaveSettings}
-        onCompleteAndScan={async () => {
-          wizardOpen = false;
-          await handleRescan();
-        }}
-        onClose={() => (wizardOpen = false)}
-      />
+      {#if wizardOpen}
+        {#await import('./lib/components/FirstRunWizard.svelte') then { default: FirstRunWizardComp }}
+          <FirstRunWizardComp
+            open={wizardOpen}
+            {settings}
+            {roots}
+            {mlStatus}
+            {mlDownloadProgress}
+            onAddFolder={handleAddFolder}
+            onRestoreBackup={handleRestoreBackup}
+            {backupBusy}
+            {backupNotice}
+            {backupError}
+            onDownloadMlProfile={handleDownloadMlProfile}
+            onSaveSettings={handleSaveSettings}
+            onCompleteAndScan={async () => {
+              wizardOpen = false;
+              await handleRescan();
+            }}
+            onClose={() => (wizardOpen = false)}
+          />
+        {/await}
+      {/if}
 
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsInitialTab}
-        {settings}
-        {roots}
-        {presets}
-        {mlStatus}
-        {mlDownloadProgress}
-        {ocrStatus}
-        onSaveSettings={handleSaveSettings}
-        onToggleRoot={handleToggleRoot}
-        onSetRootCloudExclusion={handleSetRootCloudExclusion}
-        onRebindRoot={handleRebindRoot}
-        onDeleteRoot={handleDeleteRoot}
-        onAddFolder={handleAddFolder}
-        onDownloadMlProfile={handleDownloadMlProfile}
-        onUnloadMlModels={handleUnloadMlModels}
-        onRefreshMlStatus={refreshMlStatus}
-        onRefreshOcrStatus={refreshOcrStatus}
-        onRunPendingOcr={handleRunPendingOcr}
-        {backupBusy}
-        {backupNotice}
-        {backupError}
-        onCreateBackup={handleCreateBackup}
-        onUpdateBackupNow={handleUpdateBackupNow}
-        onRestoreBackup={handleRestoreBackup}
-        onLaunchWizard={() => {
-          settingsOpen = false;
-          settingsInitialTab = null;
-          wizardOpen = true;
-        }}
-        {updateInfo}
-        onUpdateInfoChange={(info) => (updateInfo = info)}
-        onClose={() => {
-          settingsOpen = false;
-          settingsInitialTab = null;
-        }}
-      />
+      {#if settingsOpen}
+        {#await import('./lib/components/SettingsModal.svelte') then { default: SettingsModalComp }}
+          <SettingsModalComp
+            open={settingsOpen}
+            initialTab={settingsInitialTab}
+            {settings}
+            {roots}
+            {presets}
+            {mlStatus}
+            {mlDownloadProgress}
+            {ocrStatus}
+            onSaveSettings={handleSaveSettings}
+            onToggleRoot={handleToggleRoot}
+            onSetRootCloudExclusion={handleSetRootCloudExclusion}
+            onRebindRoot={handleRebindRoot}
+            onDeleteRoot={handleDeleteRoot}
+            onAddFolder={handleAddFolder}
+            onDownloadMlProfile={handleDownloadMlProfile}
+            onUnloadMlModels={handleUnloadMlModels}
+            onRefreshMlStatus={refreshMlStatus}
+            onRefreshOcrStatus={refreshOcrStatus}
+            onRunPendingOcr={handleRunPendingOcr}
+            {backupBusy}
+            {backupNotice}
+            {backupError}
+            onCreateBackup={handleCreateBackup}
+            onUpdateBackupNow={handleUpdateBackupNow}
+            onRestoreBackup={handleRestoreBackup}
+            onLaunchWizard={() => {
+              settingsOpen = false;
+              settingsInitialTab = null;
+              wizardOpen = true;
+            }}
+            {updateInfo}
+            onUpdateInfoChange={(info) => (updateInfo = info)}
+            onClose={() => {
+              settingsOpen = false;
+              settingsInitialTab = null;
+            }}
+          />
+        {/await}
+      {/if}
 
       {#if cloudConsentModal}
         <div
