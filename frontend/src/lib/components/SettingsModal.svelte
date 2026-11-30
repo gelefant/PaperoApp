@@ -9,6 +9,7 @@
     BibtexKeyPattern,
     DownloadProgressEvent,
     ExternalReaderPreset,
+    InkTranscriptionMode,
     LlmKeyStatus,
     LlmModelInfo,
     LlmProvider,
@@ -17,6 +18,7 @@
     SettingsTabId,
     SourceRoot,
     StorageHealthReport,
+    SystemInkOcrStatus,
     UiSettingsPayload,
     UpdateCheckResult,
   } from '../types';
@@ -259,6 +261,7 @@
   let bibSyncBusy = $state(false);
   let bibSyncMsg = $state('');
   let storageHealth = $state<StorageHealthReport | null>(null);
+  let inkOcrStatus = $state<SystemInkOcrStatus | null>(null);
   let maintBusy = $state(false);
   let maintMsg = $state('');
   let updateBusy = $state(false);
@@ -395,6 +398,12 @@
         .getLlmKeyStatus()
         .then((st) => {
           llmKeyStatus = st;
+        })
+        .catch(() => {});
+      api
+        .getInkOcrStatus()
+        .then((st) => {
+          inkOcrStatus = st;
         })
         .catch(() => {});
     }
@@ -1039,6 +1048,118 @@
                   </button>
                 </div>
               {/if}
+              <div class="status-box">
+                <strong>
+                  {lang === 'en'
+                    ? 'Handwritten Ink Notes OCR (Mouse / Stylus / Touch)'
+                    : 'OCR Calligrafico (Note a mano con Mouse / Pennino / Touch)'}
+                </strong>
+                <div class="status-line" style="margin-top: 4px;">
+                  {#if inkOcrStatus?.available}
+                    <span class="badge ok">
+                      {lang === 'en'
+                        ? `OS built-in: ${inkOcrStatus.engine}`
+                        : `Sistema integrato: ${inkOcrStatus.engine}`}
+                    </span>
+                  {:else}
+                    <span class="badge warn">
+                      {lang === 'en'
+                        ? 'No OS handwriting recognizer (Ubuntu / Linux)'
+                        : 'Nessun OCR calligrafico di sistema (Ubuntu / Linux)'}
+                    </span>
+                  {/if}
+                </div>
+                <label style="margin-top: 6px;">
+                  <span>
+                    {lang === 'en'
+                      ? 'Handwriting transcription engine'
+                      : 'Motore trascrizione note a mano'}
+                  </span>
+                  <select
+                    value={draft.ink_transcription_mode ?? 'system_ocr'}
+                    onchange={(e) =>
+                      (draft.ink_transcription_mode = (e.currentTarget as HTMLSelectElement)
+                        .value as InkTranscriptionMode)}
+                  >
+                    <option value="system_ocr">
+                      {lang === 'en'
+                        ? 'OS native handwriting OCR (Local, free, default)'
+                        : 'OCR calligrafico di sistema (Locale, gratuito, predefinito)'}
+                    </option>
+                    <option value="custom_command">
+                      {lang === 'en'
+                        ? 'Custom external CLI OCR command (Ubuntu / macOS / Windows)'
+                        : 'Comando OCR esterno personalizzato (Ubuntu / macOS / Windows)'}
+                    </option>
+                    <option value="vision_llm">
+                      {lang === 'en'
+                        ? 'Vision LLM (uses active LLM provider, supports LaTeX formulas)'
+                        : 'Vision LLM (usa il provider LLM attivo, supporta formule LaTeX)'}
+                    </option>
+                    <option value="disabled">
+                      {lang === 'en'
+                        ? 'Disabled (search by adjacent PDF context & manual captions only)'
+                        : 'Disattivata (usa solo contesto del PDF adiacente e note testuali)'}
+                    </option>
+                  </select>
+                </label>
+
+                {#if (draft.ink_transcription_mode ?? 'system_ocr') === 'vision_llm' && draft.llm_provider === 'disabled'}
+                  <p class="hint">
+                    {lang === 'en'
+                      ? 'Note: LLM is currently disabled in the LLM tab; Papero will fall back to local OS/custom OCR until an LLM provider is enabled.'
+                      : 'Nota: il provider LLM è disattivato nella scheda LLM; Papero userà il fallback locale finché non abiliti un provider LLM.'}
+                  </p>
+                {/if}
+
+                <label style="margin-top: 6px;">
+                  <span>
+                    {lang === 'en'
+                      ? 'Custom external handwriting OCR command (all OSes · {image} = ink PNG path)'
+                      : 'Comando OCR calligrafico esterno (tutti i SO · {image} = percorso PNG dei tratti)'}
+                  </span>
+                  <input
+                    type="text"
+                    placeholder="python3 ~/.local/bin/papero-ink-ocr.py &#123;image&#125;"
+                    value={draft.ink_ocr_command ?? ''}
+                    oninput={(e) =>
+                      (draft.ink_ocr_command =
+                        (e.currentTarget as HTMLInputElement).value.trim() || null)}
+                  />
+                </label>
+                <p class="hint">
+                  {lang === 'en'
+                    ? 'Available on Ubuntu/Linux, macOS, and Windows if you prefer another local OCR or math-OCR tool. Used automatically when "Custom external CLI" is chosen (or as fallback on Linux). Must print recognized plain text or LaTeX to stdout.'
+                    : 'Disponibile su Ubuntu/Linux, macOS e Windows se preferisci un altro OCR locale o per formule. Usato con «Comando OCR esterno personalizzato» (o automaticamente come fallback su Linux). Deve stampare il testo riconosciuto su stdout.'}
+                </p>
+                <details style="margin-top: 4px; font-size: 11.5px; color: var(--text-muted);">
+                  <summary style="cursor: pointer; font-weight: 600;">
+                    {lang === 'en'
+                      ? 'Setup instructions for Ubuntu / Linux (or custom OCR on macOS / Windows)'
+                      : 'Istruzioni per aggiungere un OCR calligrafico su Ubuntu / Linux (o personalizzato su macOS / Windows)'}
+                  </summary>
+                  <div style="margin-top: 6px; line-height: 1.45;">
+                    <p style="margin: 0 0 4px;">
+                      {lang === 'en'
+                        ? 'Ubuntu/Linux does not ship a built-in handwriting recognizer. You can plug in any offline local OCR (e.g. EasyOCR, TrOCR, RapidLaTeXOCR, or Tesseract):'
+                        : 'Ubuntu/Linux non include un OCR calligrafico di sistema. Puoi collegare qualsiasi OCR locale offline (es. EasyOCR, TrOCR, RapidLaTeXOCR oppure Tesseract):'}
+                    </p>
+                    <pre style="margin: 4px 0; padding: 6px 8px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); overflow-x: auto; font-size: 10.5px;"># 1) Offline handwriting OCR (EasyOCR — IT/EN):
+pipx install easyocr  # or: pip install --user easyocr
+# Command to paste above:
+python3 -c "import sys,easyocr; print(' '.join(easyocr.Reader(['it','en'],verbose=False).readtext(sys.argv[1],detail=0)))" &#123;image&#125;
+
+# 2) Or offline handwritten math -> LaTeX (RapidLaTeXOCR):
+pip install --user rapid-latex-ocr
+# Command:
+python3 -c "import sys; from rapid_latex_ocr import LaTeXOCR; print(LaTeXOCR()(sys.argv[1])[0])" &#123;image&#125;
+
+# 3) Lightweight fallback (printed-style block letters via Tesseract):
+tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
+                  </div>
+                </details>
+              </div>
+
               <p class="hint">
                 {lang === 'en'
                   ? 'Original PDF/DjVu files in your library folders are strictly read-only. OCR saves extracted text into the local SQLite database & BM25 index.'

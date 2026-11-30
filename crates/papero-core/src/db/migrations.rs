@@ -156,6 +156,51 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         migrate_v10_heal_djvu_false_corrupt(conn)?;
     }
 
+    if current_version < 11 {
+        migrate_v11_ink_annotations_and_note_embeddings(conn)?;
+    }
+
+    Ok(())
+}
+
+/// Adds vector ink stroke storage, handwriting OCR transcripts, spatial page context, and cached
+/// local ONNX note embeddings to `file_annotations` (schema v11).
+fn migrate_v11_ink_annotations_and_note_embeddings(conn: &Connection) -> Result<()> {
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut st = conn.prepare("PRAGMA table_info(file_annotations)")?;
+        let iter = st.query_map([], |r| r.get::<_, String>(1))?;
+        iter.filter_map(std::result::Result::ok).collect()
+    };
+
+    let tx = conn.unchecked_transaction()?;
+    if !existing_cols.contains("strokes_json") {
+        tx.execute_batch(
+            "ALTER TABLE file_annotations ADD COLUMN strokes_json TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    if !existing_cols.contains("ink_transcript") {
+        tx.execute_batch(
+            "ALTER TABLE file_annotations ADD COLUMN ink_transcript TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if !existing_cols.contains("context_text") {
+        tx.execute_batch(
+            "ALTER TABLE file_annotations ADD COLUMN context_text TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if !existing_cols.contains("embed_light_blob") {
+        tx.execute_batch("ALTER TABLE file_annotations ADD COLUMN embed_light_blob BLOB;")?;
+    }
+    if !existing_cols.contains("embed_quality_blob") {
+        tx.execute_batch("ALTER TABLE file_annotations ADD COLUMN embed_quality_blob BLOB;")?;
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?1, ?2)",
+        rusqlite::params![11i64, now],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -576,5 +621,58 @@ mod tests {
             })
             .unwrap();
         assert_eq!(pdf_state, "corrupt");
+    }
+
+    #[test]
+    fn migration_v11_upgrades_legacy_v10_file_annotations_preserving_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+
+        // Replace `file_annotations` with the exact pre-v11 schema (v10) and seed an existing note
+        conn.execute_batch(
+            "DROP TABLE file_annotations;
+             DELETE FROM schema_version WHERE version >= 11;
+             CREATE TABLE file_annotations (
+                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                 blake3_hash     TEXT NOT NULL,
+                 page_ord        INTEGER NOT NULL,
+                 kind            TEXT NOT NULL DEFAULT 'highlight',
+                 color           TEXT NOT NULL DEFAULT 'yellow',
+                 rects_json      TEXT NOT NULL DEFAULT '[]',
+                 quoted_text     TEXT NOT NULL DEFAULT '',
+                 note_markdown   TEXT NOT NULL DEFAULT '',
+                 image_data_url  TEXT,
+                 search_norm     TEXT NOT NULL DEFAULT '',
+                 created_at      INTEGER NOT NULL,
+                 updated_at      INTEGER NOT NULL
+             );
+             INSERT INTO file_annotations
+                 (blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown, search_norm, created_at, updated_at)
+             VALUES
+                 ('legacy_hash', 7, 'note', 'blue', '[]', 'Compactness', 'Check proof', 'compactness check proof', 100, 100);",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let (strokes_json, ink_transcript, context_text, has_light, has_quality): (
+            String,
+            String,
+            String,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+        ) = conn
+            .query_row(
+                "SELECT strokes_json, ink_transcript, context_text, embed_light_blob, embed_quality_blob
+                 FROM file_annotations WHERE blake3_hash = 'legacy_hash'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(strokes_json, "[]");
+        assert!(ink_transcript.is_empty());
+        assert!(context_text.is_empty());
+        assert!(has_light.is_none());
+        assert!(has_quality.is_none());
     }
 }

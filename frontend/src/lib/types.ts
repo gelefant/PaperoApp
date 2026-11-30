@@ -1,3 +1,20 @@
+export type InkTranscriptionMode = 'system_ocr' | 'custom_command' | 'vision_llm' | 'disabled';
+
+export interface SystemInkOcrStatus {
+  available: boolean;
+  engine: string;
+}
+
+export type InkColor = 'ink' | 'red' | 'blue' | 'green' | 'pink' | 'yellow';
+
+export interface InkStroke {
+  id: string;
+  tool: 'pen' | 'highlighter' | string;
+  color: InkColor | string;
+  width_norm: number;
+  points: [number, number, number][];
+}
+
 export interface NormalizedRect {
   x: number;
   y: number;
@@ -196,6 +213,8 @@ export interface UiSettingsPayload {
   ocr_dpi: number;
   ocr_front_pages_only?: boolean;
   ocr_front_pages_count?: number;
+  ink_transcription_mode?: InkTranscriptionMode;
+  ink_ocr_command?: string | null;
   check_updates_on_startup?: boolean;
   llm_provider: LlmProvider;
   llm_model: string | null;
@@ -717,30 +736,41 @@ export interface FileAnnotation {
   id: number;
   blake3_hash: string;
   page_ord: number;
-  kind: 'highlight' | 'bookmark' | 'note' | 'snip' | string;
-  color: 'yellow' | 'green' | 'blue' | 'pink' | string;
+  kind: 'highlight' | 'bookmark' | 'note' | 'snip' | 'ink' | string;
+  color: 'yellow' | 'green' | 'blue' | 'pink' | 'ink' | 'red' | string;
   rects: NormalizedRect[];
   quoted_text: string;
   note_markdown: string;
   image_data_url?: string | null;
+  strokes?: InkStroke[];
+  ink_transcript?: string;
+  context_text?: string;
   created_at: number;
   updated_at: number;
 }
 
 export interface NewFileAnnotation {
   page_ord: number;
-  kind: 'highlight' | 'bookmark' | 'note' | 'snip';
-  color?: 'yellow' | 'green' | 'blue' | 'pink';
+  kind: 'highlight' | 'bookmark' | 'note' | 'snip' | 'ink';
+  color?: 'yellow' | 'green' | 'blue' | 'pink' | 'ink' | 'red';
   rects?: NormalizedRect[];
   quoted_text?: string;
   note_markdown?: string;
   image_data_url?: string | null;
+  strokes?: InkStroke[];
+  ink_transcript?: string;
+  context_text?: string;
 }
 
 export interface UpdateFileAnnotation {
   color?: string | null;
   note_markdown?: string | null;
   quoted_text?: string | null;
+  image_data_url?: string | null;
+  rects?: NormalizedRect[] | null;
+  strokes?: InkStroke[] | null;
+  ink_transcript?: string | null;
+  context_text?: string | null;
 }
 
 export interface AnnotationSearchHit {

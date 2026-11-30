@@ -25,6 +25,7 @@
     if (kind === 'bookmark') return tr(lang, 'kindBookmark');
     if (kind === 'note') return tr(lang, 'kindNote');
     if (kind === 'snip') return tr(lang, 'kindSnip');
+    if (kind === 'ink') return tr(lang, 'kindInk');
     return tr(lang, 'kindHighlight');
   }
 </script>
@@ -74,13 +75,23 @@
             <div class="nr-snip-wrap">
               <img
                 src={hit.annotation.image_data_url}
-                alt={`Snip p. ${hit.annotation.page_ord}`}
+                alt={hit.annotation.kind === 'ink'
+                  ? `Nota a mano p. ${hit.annotation.page_ord}`
+                  : `Snip p. ${hit.annotation.page_ord}`}
                 class="nr-snip-img"
               />
             </div>
           {/if}
+          {#if hit.annotation.ink_transcript?.trim()}
+            <div class="nr-transcript">
+              <span class="nr-ocr-tag">OCR</span>
+              <span>{hit.annotation.ink_transcript.trim()}</span>
+            </div>
+          {/if}
           {#if hit.annotation.quoted_text.trim()}
             <blockquote class="nr-quote">{hit.annotation.quoted_text.trim()}</blockquote>
+          {:else if hit.annotation.context_text?.trim()}
+            <blockquote class="nr-quote">{hit.annotation.context_text.trim()}</blockquote>
           {/if}
           {#if hit.annotation.note_markdown.trim()}
             <div class="nr-note-body">
@@ -202,6 +213,29 @@
   }
   .nr-dot.dot-pink {
     background: #ec4899;
+  }
+  .nr-dot.dot-ink {
+    background: #475569;
+  }
+  .nr-dot.dot-red {
+    background: #dc2626;
+  }
+  .nr-transcript {
+    font-size: 11.5px;
+    color: var(--text);
+    line-height: 1.4;
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+  }
+  .nr-ocr-tag {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    flex-shrink: 0;
   }
   .nr-quote {
     margin: 0;

@@ -158,6 +158,22 @@ pub enum LinuxRevealMode {
     ParentXdgOpenOnly,
 }
 
+/// How handwritten ink annotations are transcribed for note search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InkTranscriptionMode {
+    /// Default: 100% local OS handwriting recognizer (Apple Vision on macOS, Windows Ink on Windows).
+    /// On Linux (where no OS recognizer is bundled), automatically falls back to `ink_ocr_command` if set.
+    #[default]
+    SystemOcr,
+    /// Custom external local CLI OCR command (`ink_ocr_command` with `{image}` placeholder), available on all OSes.
+    CustomCommand,
+    /// Optional: uses the user's configured Vision LLM (Ollama or consented cloud API, good for LaTeX math).
+    VisionLlm,
+    /// Disabled: relies solely on adjacent PDF/DjVu spatial context and optional typed captions.
+    Disabled,
+}
+
 /// Persistent user configuration (contains NO API keys or secrets).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -258,6 +274,10 @@ pub struct AppConfig {
     pub ocr_front_pages_only: bool,
     /// Number of leading pages OCR'd when `ocr_front_pages_only` is true (`1..=50`, default `8`).
     pub ocr_front_pages_count: u32,
+    /// Transcription engine used for handwritten ink annotations (`system_ocr` | `custom_command` | `vision_llm` | `disabled`).
+    pub ink_transcription_mode: InkTranscriptionMode,
+    /// Optional custom external CLI command template for handwriting OCR on any OS (supports `{image}` placeholder).
+    pub ink_ocr_command: Option<String>,
     /// Whether Papero checks GitHub Releases discretely on startup for newer versions.
     pub check_updates_on_startup: bool,
     /// Optional generative LLM provider (`disabled`, `ollama`, `anthropic`, `openai`, `gemini`).
@@ -353,6 +373,8 @@ impl Default for AppConfig {
             ocr_dpi: 250,
             ocr_front_pages_only: false,
             ocr_front_pages_count: 8,
+            ink_transcription_mode: InkTranscriptionMode::SystemOcr,
+            ink_ocr_command: None,
             check_updates_on_startup: true,
             llm_provider: crate::llm::LlmProvider::Disabled,
             llm_model: None,
@@ -559,6 +581,7 @@ pub fn sanitize_config_for_cross_os_restore(cfg: &mut AppConfig) {
     for slot in [
         &mut cfg.external_pdf_command,
         &mut cfg.external_djvu_command,
+        &mut cfg.ink_ocr_command,
     ] {
         if slot.as_deref().is_some_and(is_incompatible_external_command) {
             *slot = None;

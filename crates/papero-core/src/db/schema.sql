@@ -290,20 +290,25 @@ CREATE TABLE IF NOT EXISTS index_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_index_jobs_stage_status ON index_jobs(stage, status, priority, id);
 
--- 15. Non-destructive annotations, highlights, page bookmarks & Markdown/LaTeX notes (keyed by blake3_hash)
+-- 15. Non-destructive annotations, highlights, page bookmarks, snips, ink & Markdown/LaTeX notes (keyed by blake3_hash)
 CREATE TABLE IF NOT EXISTS file_annotations (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    blake3_hash     TEXT NOT NULL,
-    page_ord        INTEGER NOT NULL,
-    kind            TEXT NOT NULL DEFAULT 'highlight', -- 'highlight' | 'bookmark' | 'note' | 'snip'
-    color           TEXT NOT NULL DEFAULT 'yellow',    -- 'yellow' | 'green' | 'blue' | 'pink'
-    rects_json      TEXT NOT NULL DEFAULT '[]',        -- JSON array of NormalizedRect
-    quoted_text     TEXT NOT NULL DEFAULT '',
-    note_markdown   TEXT NOT NULL DEFAULT '',
-    image_data_url  TEXT,                              -- Optional PNG data URL for rectangular Area Snip annotations
-    search_norm     TEXT NOT NULL DEFAULT '',          -- Math-diacritic-folded text for fast search
-    created_at      INTEGER NOT NULL,
-    updated_at      INTEGER NOT NULL
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    blake3_hash        TEXT NOT NULL,
+    page_ord           INTEGER NOT NULL,
+    kind               TEXT NOT NULL DEFAULT 'highlight', -- 'highlight' | 'bookmark' | 'note' | 'snip' | 'ink'
+    color              TEXT NOT NULL DEFAULT 'yellow',    -- 'yellow' | 'green' | 'blue' | 'pink' | 'ink' | 'red'
+    rects_json         TEXT NOT NULL DEFAULT '[]',        -- JSON array of NormalizedRect
+    quoted_text        TEXT NOT NULL DEFAULT '',
+    note_markdown      TEXT NOT NULL DEFAULT '',
+    image_data_url     TEXT,                              -- Optional PNG data URL for Area Snip / Ink preview
+    strokes_json       TEXT NOT NULL DEFAULT '[]',        -- JSON array of canonical [0,1] InkStroke vectors
+    ink_transcript     TEXT NOT NULL DEFAULT '',          -- Transcribed handwriting text (OS OCR / Vision LLM)
+    context_text       TEXT NOT NULL DEFAULT '',          -- Adjacent/underlying PDF/DjVu passage context
+    embed_light_blob   BLOB,                              -- Cached 384-d L2-normalized f32 embedding (light)
+    embed_quality_blob BLOB,                              -- Cached 1024-d L2-normalized f32 embedding (quality)
+    search_norm        TEXT NOT NULL DEFAULT '',          -- Math-diacritic-folded text for fast search
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_file_annotations_hash_page ON file_annotations(blake3_hash, page_ord, id);
 CREATE INDEX IF NOT EXISTS idx_file_annotations_hash_kind ON file_annotations(blake3_hash, kind);

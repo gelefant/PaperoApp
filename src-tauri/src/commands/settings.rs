@@ -2,7 +2,9 @@ use crate::commands::search::spawn_background_embedder;
 use crate::state::AppState;
 use papero_core::backup::{stage_pending_restore, BackupReport, RestoreReport};
 use papero_core::bibtex::{BibtexFormat, BibtexKeyPattern};
-use papero_core::config::{normalize_metadata_source_priority, AppConfig, LinuxRevealMode};
+use papero_core::config::{
+    normalize_metadata_source_priority, AppConfig, InkTranscriptionMode, LinuxRevealMode,
+};
 use papero_core::credentials::{load_polite_email, save_polite_email};
 use papero_core::extract::ocr::{
     detect_tesseract, enqueue_ocr_for_scanned_files, run_ocr_for_file, run_pending_ocr_queue,
@@ -81,6 +83,10 @@ pub struct UiSettingsPayload {
     pub ocr_front_pages_only: bool,
     #[serde(default = "default_ocr_front_pages_setting")]
     pub ocr_front_pages_count: u32,
+    #[serde(default)]
+    pub ink_transcription_mode: InkTranscriptionMode,
+    #[serde(default)]
+    pub ink_ocr_command: Option<String>,
     #[serde(default = "default_true_setting")]
     pub check_updates_on_startup: bool,
     pub llm_provider: LlmProvider,
@@ -161,6 +167,8 @@ pub async fn get_ui_settings(state: State<'_, Arc<AppState>>) -> Result<UiSettin
             ocr_dpi: cfg.ocr_dpi,
             ocr_front_pages_only: cfg.ocr_front_pages_only,
             ocr_front_pages_count: cfg.ocr_front_pages_count,
+            ink_transcription_mode: cfg.ink_transcription_mode,
+            ink_ocr_command: cfg.ink_ocr_command.clone(),
             check_updates_on_startup: cfg.check_updates_on_startup,
             llm_provider: cfg.llm_provider,
             llm_model: cfg.llm_model.clone(),
@@ -259,6 +267,13 @@ pub async fn save_ui_settings(
         cfg.ocr_dpi = settings.ocr_dpi.clamp(150, 350);
         cfg.ocr_front_pages_only = settings.ocr_front_pages_only;
         cfg.ocr_front_pages_count = settings.ocr_front_pages_count.clamp(1, 50);
+        cfg.ink_transcription_mode = settings.ink_transcription_mode;
+        cfg.ink_ocr_command = settings
+            .ink_ocr_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         cfg.check_updates_on_startup = settings.check_updates_on_startup;
         cfg.llm_provider = settings.llm_provider;
         cfg.llm_model = settings

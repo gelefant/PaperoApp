@@ -3345,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "papero-app"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
  "http",
  "papero-core",
@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "papero-core"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3371,6 +3371,8 @@ dependencies = [
  "ndarray",
  "notify",
  "notify-debouncer-full",
+ "objc2",
+ "objc2-foundation",
  "ort",
  "pdfium-render",
  "percent-encoding",
@@ -3398,12 +3400,15 @@ dependencies = [
  "usearch",
  "uuid",
  "walkdir",
+ "windows",
+ "windows-collections",
+ "windows-numerics",
  "zstd",
 ]
 
 [[package]]
 name = "papero-eval"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
  "clap",
  "papero-core",

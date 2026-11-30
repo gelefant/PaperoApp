@@ -69,6 +69,20 @@ pub fn unpack_bboxes(blob: &[u8]) -> Vec<NormalizedRect> {
     out
 }
 
+/// Vector freehand stroke stored in canonical unrotated `[0.0, 1.0]` page coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InkStroke {
+    pub id: String,
+    /// `"pen"` | `"highlighter"`
+    pub tool: String,
+    /// `"ink"` | `"red"` | `"blue"` | `"green"` | `"pink"` | `"yellow"`
+    pub color: String,
+    /// Stroke width normalized relative to page short edge (e.g. `0.0025` for medium pen).
+    pub width_norm: f32,
+    /// Sequence of `[x, y, pressure]` points in `[0.0, 1.0]` canonical page space (`0°` rotation).
+    pub points: Vec<[f32; 3]>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedSpan {
     pub text: String,

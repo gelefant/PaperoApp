@@ -306,8 +306,8 @@
       type="search"
       placeholder={notesScopeActive
         ? lang === 'en'
-          ? 'Search your personal notes, highlights & bookmarks…'
-          : 'Cerca nelle tue note, evidenziazioni e segnalibri…'
+          ? 'Semantic & keyword search in your notes, ink notes & highlights…'
+          : 'Ricerca semantica e testuale nelle tue note, note a mano ed evidenziazioni…'
         : searchMode === 'content'
           ? statementsOnly
             ? lang === 'en'

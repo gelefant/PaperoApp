@@ -12,7 +12,7 @@ Papero scans your existing folders, lets you search inside all your documents in
 
 - **One library for all your folders:** Point Papero to one or more folders on your PC/Mac/external drives — it catalogs your PDFs and DjVu files automatically, with real-time folder watching and seamless cross-OS folder rebinding.
 - **Instant built-in reader:** Opens 800+ page PDFs and DjVu books right inside the app with streaming range loading, clickable internal PDF links (`\ref`, `\cite`, TOC) with **live hover micro-previews** + **direct inter-document bridges** (*Open in Papero* / *Split ◫* when the cited work is in your library) + `Alt+←` / `Alt+→` jump history, persistent reading position, **Seppia / Night** modes, **2-page spread**, **Zen reading mode (`⌘\`)**, **resizable panes & collapsible catalog (`⇧⌘B`)**, **side-by-side split view** (across two documents or two independent views of the **same** document), per-file **±90° rotation**, and real `⌘F` / `Ctrl+F` visual search highlighting with hyphenation & mathematical diacritic folding.
-- **Non-destructive reading annotations & Area Snip (`⇧⌘S`):** Highlight passages in 4 colors, drop page bookmarks, snip rectangular **formula/diagram/theorem regions** (*Copy PNG*, *Save visual note*, or optional **Vision LLM → LaTeX / `tikz-cd`** transcription), and write personal **Markdown / LaTeX** notes keyed by file content hash (surviving file moves/renames), searchable via the dedicated **Notes** search toggle and exportable to `.md`.
+- **Non-destructive reading annotations, Handwritten Ink (`⇧⌘D`) & Area Snip (`⇧⌘S`):** Highlight passages in 4 colors, drop page bookmarks, write **handwritten vector notes** directly on PDF/DjVu pages with mouse, stylus, or touch (palm-rejection finger scrolling, pen / freehand highlighter / stroke eraser, adaptive Night-mode ink, spatial auto-grouping, Undo/Redo, zero modification of source files), snip rectangular **formula/diagram/theorem regions** (*Copy PNG*, *Save visual note*, or optional **Vision LLM → LaTeX / `tikz-cd`**), and write personal **Markdown / LaTeX** notes keyed by file content hash (surviving file moves/renames). When at least one note exists, the conditional **Notes** search scope runs **100% local hybrid semantic (ONNX) + OCR-fuzzy search** across handwritten notes, typed notes, highlights, snips, and adjacent PDF/DjVu theorem context, and exports everything to `.md`.
 - **Smart filtered search & mathematical statements:** Find papers by title, author, year, MSC2020, tag, cluster, collection, folder, or full-text hybrid search (BM25 + optional local semantic vectors & cross-encoder reranker) with a dedicated **Statements only** filter and subtype selector (*Theorems/Lemmas/Propositions, Definitions, Remarks, Examples, Conjectures*) — tolerant to accents and transliterations (`Poincaré` / `Poincare`, `Erdős` / `Erdos`, `Čech` / `Cech`).
 - **Automatic citations, Smart Paste & Live `.bib` Auto-Sync (Global & per Collection):** Automatically fills bibliographic metadata from **14 free, zero-API-key databases**, supports instant *Paste DOI / arXiv / MR / ISBN / URL / BibTeX* resolution, configurable citation keys (`MR`, `AuthorYear`, `AuthorYearWord`, BibTeX/BibLaTeX) with optional per-document **custom key override** and full collision disambiguation, one-click `\cite{key}` copy guaranteed to match exported `.bib` files, and optional live auto-sync to a global `.bib` file and/or dedicated **per-collection `.bib` files** for individual papers/projects.
 - **Organize, discover & stay fast:** Global **Command Palette (`⌘K`)**, multi-select batch actions (`Shift` / `⌘` / `Ctrl+Click`), right-click *Add to collection*, reorderable **Collections**, **Quick Views** (*Recent*, *Reading*, *Starred ★*) & **Saved Searches**, **Similar documents** (local HNSW), local **Cites / Cited by** links, **Suggested Classics** modal (most-cited missing papers & books from local citation caches), arXiv preprint published-version alerts, 4-level duplicate detection, MSC2020 navigation, one-file Zstd backups, local storage maintenance, and discrete GitHub release update notifications.
@@ -70,13 +70,13 @@ Open Papero, follow the quick 4-step welcome wizard (or restore directly from an
 
 ### Core Architecture & Features
 
-- **Strictly Read-Only Guarantee & Derived Storage:** Papero never writes into configured `source_roots` — enforced across rescans, OCR, BibTeX/CSV/Markdown exports, and global/per-collection Live `.bib` Auto-Sync. All derived state (SQLite WAL schema v9, Tantivy BM25 index, disk-mmapped USearch HNSW vectors, DjVu raster LRU cache, and HTTP metadata cache) lives strictly inside the OS application data directory.
+- **Strictly Read-Only Guarantee & Derived Storage:** Papero never writes into configured `source_roots` — enforced across rescans, OCR, BibTeX/CSV/Markdown exports, and global/per-collection Live `.bib` Auto-Sync. All derived state (SQLite WAL schema v11, Tantivy BM25 index, disk-mmapped USearch HNSW vectors, DjVu raster LRU cache, and HTTP metadata cache) lives strictly inside the OS application data directory.
 - **Incremental BLAKE3 Rescan & Source Archive:** Tracks 7 file states (`unchanged`, `new`, `copy`, `moved`, `modified`, `removed` with BLAKE3-keyed manual metadata & reading-status archive restoration, `offline`/unmounted drives preserved without purging metadata), with cross-OS folder rebinding (`rebind_source_root`).
 - **Instant Unified PDF & DjVu Viewer:**
   - Byte-range streaming (`read_pdf_range_cmd` / `papero-doc://` HTTP `206 Partial Content`) opens 800+ page PDFs via lazily loaded `pdf.js` without loading whole files into RAM.
   - Background `ddjvu` rasterization with bounded disk LRU cache + invisible selectable text layer from `djvused` S-expressions.
   - Lightweight internal-only PDF link hotspots (`\ref`, `\cite`, equations, TOC) with **cropped hover micro-previews** (debounced + LRU cached) + per-tab Back/Forward jump history (`Alt+←` / `Alt+→`).
-  - Non-destructive highlights (`NormalizedRect[]` in 4 colors), page bookmarks, and Markdown/LaTeX notes persisted in SQLite keyed by `blake3_hash` + `page_ord`, searchable via a conditional **Notes** search toggle and exportable to Markdown.
+  - Non-destructive highlights (`NormalizedRect[]` in 4 colors), page bookmarks, **auto-grouped handwritten vector ink notes (`⇧⌘D`)** stored in canonical unrotated `[0, 1]` page coordinates (surviving zoom and `±90°` rotation, with local OS handwriting OCR via **Apple Vision** on macOS / **Windows Ink** on Windows, cross-OS custom CLI OCR hook, optional Vision LLM transcription, and automatic spatial anchoring to adjacent `passages` / theorem statements), Area Snips (`⇧⌘S`), and Markdown/LaTeX notes persisted in SQLite keyed by `blake3_hash` + `page_ord`. Searchable via the conditional **Notes** scope (visible only when annotations exist) combining **local ONNX semantic vectors + OCR-fuzzy lexical matching + RRF** and exportable to Markdown.
   - Persistent per-file reading state (`last_page_ord`, `last_opened_at`, `zoom_mode`, `custom_zoom`, `rotation_deg`), **Normal / Sepia / Night** page color filters, virtualized **2-page spread**, **Zen mode (`⌘\`)**, **side-by-side 2-document split view**, and real `⌘F` / `Ctrl+F` visual match highlighting (diacritic folding + hyphenated line-break joining across PDF & DjVu).
   - Optional detached viewer windows and OS external reader presets (`DjView`, `Skim`, `SumatraPDF`, `Okular`, `Evince`, `Zathura`, macOS `Preview`).
 - **Filtered Hybrid Search, Math Statements & Lazy KaTeX Rendering (100% Local):**
@@ -143,6 +143,40 @@ Tesseract recognizes prose well on clean scans but often struggles with multi-li
   marker_single /path/to/paper.pdf --output_dir ./marker_out
   ```
 - Papero stores imported LaTeX snippets as dedicated formula passages (`is_alt_formula = 1`), rendered via lazy KaTeX and preserved even if you re-run Tesseract OCR later.
+
+### 3. Handwriting / Calligraphy OCR on Ubuntu / Linux (or Custom OCR on Any OS)
+
+For handwritten ink notes (`⇧⌘D`), Papero uses **zero-bundle native OS handwriting recognition** out of the box on **macOS** (*Apple Vision*) and **Windows 10/11** (*Windows Ink / Media OCR*) — with zero LLM dependency and zero extra installer bloat.
+
+Because **Ubuntu / Linux** does not ship a built-in system handwriting recognizer (and users on **macOS / Windows** may also prefer a specialized offline OCR or handwritten-math tool), Papero exposes an all-OS external command hook in **Settings → OCR → OCR calligrafico (Note a mano)**:
+
+1. Open **Settings → OCR**, scroll to **OCR calligrafico (Note a mano)**.
+2. Set **Motore trascrizione note a mano** to **Comando OCR esterno personalizzato** *(or keep `OCR di sistema` on Ubuntu/Linux, which automatically falls back to the custom command when set)*.
+3. Enter a command template using the `{image}` placeholder (Papero passes a temporary high-contrast PNG of the ink strokes, reads recognized plain text or LaTeX from `stdout`, enforces a 30s timeout, and deletes the temp image):
+
+- **Ubuntu / Linux (or macOS / Windows) — Offline handwriting prose (EasyOCR, IT/EN):**
+  ```bash
+  pip install --user easyocr
+  ```
+  Command to paste in **Settings → OCR → Comando OCR calligrafico esterno**:
+  ```bash
+  python3 -c "import sys,easyocr; print(' '.join(easyocr.Reader(['it','en'],verbose=False).readtext(sys.argv[1],detail=0)))" {image}
+  ```
+- **Offline handwritten math → LaTeX (RapidLaTeXOCR):**
+  ```bash
+  pip install --user rapid-latex-ocr
+  ```
+  Command to paste in Settings:
+  ```bash
+  python3 -c "import sys; from rapid_latex_ocr import LaTeXOCR; print(LaTeXOCR()(sys.argv[1])[0])" {image}
+  ```
+- **Lightweight fallback (block letters via Tesseract, if already installed):**
+  ```bash
+  tesseract {image} stdout -l ita+eng --psm 6
+  ```
+- **Optional Vision LLM mode:** If you already enabled **Ollama** (e.g. `qwen2.5-vl` / `minicpm-v` locally) or a cloud API in **Settings → LLM**, you can also select **Vision LLM** in the same dropdown for combined prose + handwritten LaTeX transcription.
+
+*(Even with handwriting OCR disabled or unconfigured on Ubuntu, handwritten notes are always automatically anchored to the adjacent/underlying PDF/DjVu text and theorem labels so they remain discoverable in Notes search.)*
 
 ---
 

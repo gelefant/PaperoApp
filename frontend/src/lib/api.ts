@@ -479,6 +479,7 @@ export const api = {
       query,
       fileId: fileId ?? null,
     }),
+  getInkOcrStatus: () => invoke<import('./types').SystemInkOcrStatus>('get_ink_ocr_status_cmd'),
   exportAnnotationsMarkdown: (fileId?: number | null, filePath?: string | null) =>
     invoke<string>('export_annotations_markdown_cmd', {
       fileId: fileId ?? null,

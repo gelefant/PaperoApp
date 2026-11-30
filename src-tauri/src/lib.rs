@@ -264,6 +264,7 @@ pub fn run() {
             commands::delete_file_annotation_cmd,
             commands::toggle_page_bookmark_cmd,
             commands::search_annotations_cmd,
+            commands::get_ink_ocr_status_cmd,
             commands::export_annotations_markdown_cmd,
             commands::upsert_reading_state_cmd,
             commands::set_document_reading_status_cmd,

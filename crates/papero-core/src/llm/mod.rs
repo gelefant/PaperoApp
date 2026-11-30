@@ -7,7 +7,7 @@ pub use citations::parse_citations;
 pub use client::{
     convert_snip_image_to_latex, generate_grounded_answer, generate_grounded_answer_streaming,
     list_models, map_provider_http_error, send_prepared_prompt, send_prepared_prompt_streaming,
-    verify_provider_key,
+    transcribe_handwritten_ink_with_llm, verify_provider_key,
 };
 pub use guard::{
     accept_cloud_consent, build_document_grounding_system_prompt, build_grounding_system_prompt,

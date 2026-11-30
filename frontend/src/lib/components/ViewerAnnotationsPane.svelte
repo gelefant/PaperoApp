@@ -8,7 +8,12 @@
     lang?: Lang;
     annotations: FileAnnotation[];
     onJump: (pageOrd: number, rects: NormalizedRect[]) => void;
-    onUpdateNote: (id: number, noteMarkdown: string, color?: string) => Promise<void>;
+    onUpdateNote: (
+      id: number,
+      noteMarkdown: string,
+      color?: string,
+      inkTranscript?: string | null
+    ) => Promise<void>;
     onDelete: (id: number) => Promise<void>;
     onExportMarkdown: () => Promise<void>;
   }
@@ -25,15 +30,22 @@
   let filterText = $state('');
   let editingId = $state<number | null>(null);
   let draftNote = $state('');
+  let draftTranscript = $state('');
   let draftColor = $state('yellow');
   let exporting = $state(false);
+
+  $effect(() => {
+    if (annotations.length === 0 && filterText) {
+      filterText = '';
+    }
+  });
 
   const filtered = $derived.by(() => {
     const q = foldMathDiacritics(filterText).trim();
     if (!q) return annotations;
     return annotations.filter((a) => {
       const hay = foldMathDiacritics(
-        `${a.quoted_text} ${a.note_markdown} ${a.kind} p.${a.page_ord}`
+        `${a.quoted_text} ${a.note_markdown} ${a.ink_transcript ?? ''} ${a.context_text ?? ''} ${a.kind} p.${a.page_ord}`
       );
       return hay.includes(q);
     });
@@ -42,11 +54,17 @@
   function startEdit(a: FileAnnotation) {
     editingId = a.id;
     draftNote = a.note_markdown;
+    draftTranscript = a.ink_transcript ?? '';
     draftColor = a.color;
   }
 
-  async function saveEdit(id: number) {
-    await onUpdateNote(id, draftNote, draftColor);
+  async function saveEdit(a: FileAnnotation) {
+    await onUpdateNote(
+      a.id,
+      draftNote,
+      draftColor,
+      a.kind === 'ink' ? draftTranscript : undefined
+    );
     editingId = null;
   }
 
@@ -63,28 +81,31 @@
     if (kind === 'bookmark') return tr(lang, 'kindBookmark');
     if (kind === 'note') return tr(lang, 'kindNote');
     if (kind === 'snip') return tr(lang, 'kindSnip');
+    if (kind === 'ink') return tr(lang, 'kindInk');
     return tr(lang, 'kindHighlight');
   }
 </script>
 
 <div class="ann-pane">
-  <div class="ann-head">
-    <input
-      type="search"
-      class="ann-filter"
-      placeholder={tr(lang, 'filterNotesPlaceholder')}
-      bind:value={filterText}
-    />
-    <button
-      type="button"
-      class="exp-btn"
-      disabled={exporting || annotations.length === 0}
-      title={tr(lang, 'exportNotesMdTip')}
-      onclick={triggerExport}
-    >
-      .md
-    </button>
-  </div>
+  {#if annotations.length > 0}
+    <div class="ann-head">
+      <input
+        type="search"
+        class="ann-filter"
+        placeholder={tr(lang, 'filterNotesPlaceholder')}
+        bind:value={filterText}
+      />
+      <button
+        type="button"
+        class="exp-btn"
+        disabled={exporting}
+        title={tr(lang, 'exportNotesMdTip')}
+        onclick={triggerExport}
+      >
+        .md
+      </button>
+    </div>
+  {/if}
 
   {#if filtered.length === 0}
     <div class="ann-empty">
@@ -131,7 +152,11 @@
               class="ann-snip-thumb-btn"
               onclick={() => onJump(a.page_ord, a.rects)}
             >
-              <img src={a.image_data_url} alt={`Snip p. ${a.page_ord}`} class="ann-snip-thumb" />
+              <img
+                src={a.image_data_url}
+                alt={a.kind === 'ink' ? `Nota a mano p. ${a.page_ord}` : `Snip p. ${a.page_ord}`}
+                class="ann-snip-thumb"
+              />
             </button>
           {/if}
 
@@ -147,6 +172,17 @@
 
           {#if editingId === a.id}
             <div class="ann-editor">
+              {#if a.kind === 'ink'}
+                <label class="ann-edit-lbl">
+                  <span>{tr(lang, 'inkTranscriptLabel')}</span>
+                  <input
+                    type="text"
+                    class="ann-transcript-input"
+                    placeholder={tr(lang, 'inkTranscriptPlaceholder')}
+                    bind:value={draftTranscript}
+                  />
+                </label>
+              {/if}
               <textarea
                 rows="3"
                 placeholder={tr(lang, 'snipNotePlaceholder')}
@@ -154,7 +190,7 @@
               ></textarea>
               <div class="ann-edit-bar">
                 <div class="color-dots">
-                  {#each ['yellow', 'green', 'blue', 'pink'] as c}
+                  {#each a.kind === 'ink' ? ['ink', 'red', 'blue', 'green', 'pink', 'yellow'] : ['yellow', 'green', 'blue', 'pink'] as c}
                     <button
                       type="button"
                       class="cdot dot-{c}"
@@ -168,16 +204,33 @@
                   <button type="button" class="mini" onclick={() => (editingId = null)}>
                     {tr(lang, 'cancel')}
                   </button>
-                  <button type="button" class="mini primary" onclick={() => saveEdit(a.id)}>
+                  <button type="button" class="mini primary" onclick={() => saveEdit(a)}>
                     {tr(lang, 'save')}
                   </button>
                 </div>
               </div>
             </div>
-          {:else if a.note_markdown}
-            <div class="ann-note">
-              <MathMarkdown text={a.note_markdown} compact={true} />
-            </div>
+          {:else}
+            {#if a.ink_transcript?.trim()}
+              <div class="ann-transcript">
+                <span class="ann-meta-tag">OCR</span>
+                <span>{a.ink_transcript.trim()}</span>
+              </div>
+            {/if}
+            {#if a.note_markdown}
+              <div class="ann-note">
+                <MathMarkdown text={a.note_markdown} compact={true} />
+              </div>
+            {/if}
+            {#if a.context_text?.trim() && !a.quoted_text}
+              <button
+                type="button"
+                class="ann-context"
+                onclick={() => onJump(a.page_ord, a.rects)}
+              >
+                {tr(lang, 'inkContextLabel')}: {a.context_text.slice(0, 140)}{a.context_text.length > 140 ? '…' : ''}
+              </button>
+            {/if}
           {/if}
         </div>
       {/each}
@@ -246,6 +299,12 @@
   }
   .ann-card.color-pink {
     border-left-color: #ec4899;
+  }
+  .ann-card.color-ink {
+    border-left-color: #475569;
+  }
+  .ann-card.color-red {
+    border-left-color: #dc2626;
   }
   .ann-card-head {
     display: flex;
@@ -321,6 +380,33 @@
     line-height: 1.35;
     cursor: pointer;
   }
+  .ann-transcript {
+    font-size: 11.5px;
+    color: var(--text);
+    line-height: 1.38;
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+  }
+  .ann-meta-tag {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .ann-context {
+    border: none;
+    background: transparent;
+    text-align: left;
+    padding: 0;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    line-height: 1.32;
+    cursor: pointer;
+  }
   .ann-note {
     padding-top: 2px;
   }
@@ -328,6 +414,23 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+  }
+  .ann-edit-lbl {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+  .ann-transcript-input {
+    width: 100%;
+    font-size: 11.5px;
+    padding: 4px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    color: var(--text);
+    box-sizing: border-box;
   }
   .ann-editor textarea {
     width: 100%;
@@ -360,6 +463,12 @@
   }
   .cdot.selected {
     border-color: var(--text);
+  }
+  .dot-ink {
+    background: #1e293b;
+  }
+  .dot-red {
+    background: #dc2626;
   }
   .dot-yellow {
     background: #facc15;

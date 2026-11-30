@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { save as saveFileDialog } from '@tauri-apps/plugin-dialog';
   import { api } from '../api';
   import { tr, type Lang } from '../i18n';
@@ -19,6 +20,8 @@
     FileAnnotation,
     FilePageInfo,
     FileViewerInfo,
+    InkColor,
+    InkStroke,
     LlmProvider,
     NormalizedRect,
     OutlineItem,
@@ -35,6 +38,20 @@
     normalizeDragRect,
     type PositionedLineToken,
   } from '../viewerSnipUtils';
+  import {
+    INK_COLORS,
+    canonicalRectToViewportRect,
+    computeStrokesBoundingRect,
+    findInkAnnotationsToMerge,
+    hitTestStrokesForErase,
+    inkStrokeCssColor,
+    nextInkStrokeId,
+    renderInkPreviewDataUrl,
+    simplifyStrokePoints,
+    strokeToViewportSvgPath,
+    unionRects,
+    viewportToCanonicalPoint,
+  } from '../viewerInkUtils';
   import { attachSelectableTextLayer } from '../textLayerSelection';
   import ViewerAnnotationsPane from './ViewerAnnotationsPane.svelte';
   import ViewerAskPanel from './ViewerAskPanel.svelte';
@@ -417,6 +434,41 @@
     x: number;
     y: number;
   } | null>(null);
+
+  // Handwritten Ink Notes tool (⇧⌘D): pen / highlighter / stroke-eraser with spatial auto-grouping
+  type InkTool = 'pen' | 'highlighter' | 'eraser';
+  type InkSize = 'thin' | 'medium' | 'thick';
+  type InkHistoryAction = {
+    kind: 'draw';
+    pageOrd: number;
+    stroke: InkStroke;
+  };
+  const INK_FLUSH_DELAY_MS = 900;
+
+  let inkMode = $state(false);
+  let inkTool = $state<InkTool>('pen');
+  let inkColor = $state<InkColor>('ink');
+  let inkSize = $state<InkSize>('medium');
+  let inkTouchScrolls = $state(true);
+  let pendingInkByPage = $state<Record<number, InkStroke[]>>({});
+  let activeInkStroke = $state<{
+    pageOrd: number;
+    pointerId: number;
+    stroke: InkStroke;
+  } | null>(null);
+  let activeEraser = $state<{
+    pageOrd: number;
+    pointerId: number;
+    lastCanonical: [number, number];
+    erasedIds: Set<string>;
+    touchedAnnIds: Set<number>;
+  } | null>(null);
+  let erasedPreviewIds = $state<Set<string>>(new Set());
+  let inkUndoStack = $state<InkHistoryAction[]>([]);
+  let inkRedoStack = $state<InkHistoryAction[]>([]);
+  const inkFlushTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  let inkSavingPromise: Promise<void> = Promise.resolve();
+  let unlistenAnnotationUpdated: UnlistenFn | null = null;
 
   // Hover micro-preview for internal PDF links (\ref, \cite, equations, TOC) + inter-document library bridge
   let linkPreview = $state<{
@@ -1092,7 +1144,7 @@
   }
 
   function handleViewportMouseUp() {
-    if (snipMode || !scrollEl || !info) return;
+    if (snipMode || inkMode || !scrollEl || !info) return;
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       selectionPopover = null;
@@ -1291,12 +1343,452 @@
     sidebarMode = 'annotations';
   }
 
-  async function handleUpdateAnnotation(id: number, noteMarkdown: string, color?: string) {
+  function inkStrokeWidthNorm(tool: InkTool, size: InkSize): number {
+    if (tool === 'highlighter') {
+      return size === 'thin' ? 0.016 : size === 'thick' ? 0.032 : 0.023;
+    }
+    return size === 'thin' ? 0.0022 : size === 'thick' ? 0.0056 : 0.0036;
+  }
+
+  function pageAspectRatio(pageOrd: number): number {
+    const p = info?.pages.find((pg) => pg.page_ord === pageOrd);
+    if (p && p.width_pts > 1 && p.height_pts > 1) {
+      return p.width_pts / p.height_pts;
+    }
+    return 0.707;
+  }
+
+  function toggleInkMode(next?: boolean) {
+    const target = next ?? !inkMode;
+    if (!target) {
+      void flushAllPendingInk();
+    } else {
+      snipMode = false;
+      snipDrag = null;
+      snipPopover = null;
+      selectionPopover = null;
+    }
+    inkMode = target;
+  }
+
+  function selectInkTool(tool: InkTool) {
+    if (tool === 'eraser') {
+      void flushAllPendingInk();
+    } else if (tool === 'highlighter' && inkTool !== 'highlighter' && inkColor === 'ink') {
+      inkColor = 'yellow';
+    } else if (tool === 'pen' && inkTool !== 'pen' && inkColor === 'yellow') {
+      inkColor = 'ink';
+    }
+    inkTool = tool;
+  }
+
+  function scheduleInkFlush(pageOrd: number) {
+    const prev = inkFlushTimers.get(pageOrd);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      inkFlushTimers.delete(pageOrd);
+      void flushPendingInkPage(pageOrd);
+    }, INK_FLUSH_DELAY_MS);
+    inkFlushTimers.set(pageOrd, timer);
+  }
+
+  function flushAllPendingInk(): Promise<void> {
+    for (const timer of inkFlushTimers.values()) {
+      clearTimeout(timer);
+    }
+    inkFlushTimers.clear();
+    const pages = Object.keys(pendingInkByPage)
+      .map(Number)
+      .filter((p) => (pendingInkByPage[p]?.length ?? 0) > 0);
+    if (pages.length === 0) return inkSavingPromise;
+    for (const p of pages) {
+      void flushPendingInkPage(p);
+    }
+    return inkSavingPromise;
+  }
+
+  function flushPendingInkPage(pageOrd: number): Promise<void> {
+    const batch = pendingInkByPage[pageOrd];
+    if (!batch || batch.length === 0) return inkSavingPromise;
+
+    const nextPending = { ...pendingInkByPage };
+    delete nextPending[pageOrd];
+    pendingInkByPage = nextPending;
+
+    const activeFid = fileId;
+    const aspect = pageAspectRatio(pageOrd);
+
+    inkSavingPromise = inkSavingPromise
+      .then(async () => {
+        if (batch.length === 0) return;
+        const batchRect = computeStrokesBoundingRect(batch);
+        if (!batchRect) return;
+
+        const pageInkAnns = annotations.filter(
+          (a) => a.page_ord === pageOrd && a.kind === 'ink'
+        );
+        const mergeTargets = findInkAnnotationsToMerge(batchRect, pageInkAnns);
+
+        if (mergeTargets.length === 0) {
+          const preview = renderInkPreviewDataUrl(batch, aspect);
+          const dominantColor = batch[batch.length - 1]?.color ?? 'ink';
+          await api.createFileAnnotation(activeFid, {
+            page_ord: pageOrd,
+            kind: 'ink',
+            color: dominantColor as InkColor,
+            rects: [batchRect],
+            quoted_text: '',
+            note_markdown: '',
+            image_data_url: preview,
+            strokes: batch,
+          });
+        } else {
+          const primary = mergeTargets[0];
+          const mergedStrokes: InkStroke[] = [];
+          const seenIds = new Set<string>();
+          for (const ann of mergeTargets) {
+            for (const st of ann.strokes ?? []) {
+              if (!seenIds.has(st.id)) {
+                seenIds.add(st.id);
+                mergedStrokes.push(st);
+              }
+            }
+          }
+          for (const st of batch) {
+            if (!seenIds.has(st.id)) {
+              seenIds.add(st.id);
+              mergedStrokes.push(st);
+            }
+          }
+
+          const mergedRect =
+            computeStrokesBoundingRect(mergedStrokes) ??
+            unionRects([batchRect, ...mergeTargets.flatMap((a) => a.rects)]) ??
+            batchRect;
+          const mergedNotes = mergeTargets
+            .map((a) => a.note_markdown.trim())
+            .filter(Boolean)
+            .join('\n\n');
+          const preview = renderInkPreviewDataUrl(mergedStrokes, aspect);
+
+          await api.updateFileAnnotation(primary.id, {
+            rects: [mergedRect],
+            strokes: mergedStrokes,
+            note_markdown: mergedNotes,
+            image_data_url: preview,
+          });
+
+          for (let i = 1; i < mergeTargets.length; i++) {
+            await api.deleteFileAnnotation(mergeTargets[i].id);
+          }
+        }
+
+        if (!destroyed && activeFid === fileId) {
+          await refreshAnnotations(activeFid);
+          onAnnotationsChanged?.();
+        }
+      })
+      .catch((err) => {
+        onStatusMessage?.(`Errore salvataggio nota a mano: ${String(err)}`);
+      });
+
+    return inkSavingPromise;
+  }
+
+  function pointerToCanonical(overlay: HTMLElement, e: PointerEvent): [number, number] | null {
+    const rect = overlay.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const vx = (e.clientX - rect.left) / rect.width;
+    const vy = (e.clientY - rect.top) / rect.height;
+    return viewportToCanonicalPoint(vx, vy, rotationDeg);
+  }
+
+  function handleInkPointerDown(pageOrd: number, e: PointerEvent) {
+    if (!inkMode || !info) return;
+    // Palm rejection: let touch scroll naturally when `inkTouchScrolls` is active
+    if (e.pointerType === 'touch' && inkTouchScrolls) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const overlay = e.currentTarget as HTMLElement;
+    const pt = pointerToCanonical(overlay, e);
+    if (!pt) return;
+
+    try {
+      overlay.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer
+    }
+
+    if (inkTool === 'eraser') {
+      const state = {
+        pageOrd,
+        pointerId: e.pointerId,
+        lastCanonical: pt,
+        erasedIds: new Set<string>(),
+        touchedAnnIds: new Set<number>(),
+      };
+      activeEraser = state;
+      applyEraserSegment(state, pt, pt);
+      return;
+    }
+
+    const pressure =
+      e.pointerType === 'pen' && e.pressure > 0 ? Math.max(0.15, Math.min(1, e.pressure)) : 0.55;
+    const stroke: InkStroke = {
+      id: nextInkStrokeId(),
+      tool: inkTool,
+      color: inkColor,
+      width_norm: inkStrokeWidthNorm(inkTool, inkSize),
+      points: [[pt[0], pt[1], pressure]],
+    };
+    activeInkStroke = { pageOrd, pointerId: e.pointerId, stroke };
+  }
+
+  function applyEraserSegment(
+    state: {
+      pageOrd: number;
+      lastCanonical: [number, number];
+      erasedIds: Set<string>;
+      touchedAnnIds: Set<number>;
+    },
+    segStart: [number, number],
+    segEnd: [number, number]
+  ) {
+    let changed = false;
+    const radius = inkSize === 'thin' ? 0.01 : inkSize === 'thick' ? 0.024 : 0.015;
+
+    // 1. Erase against any unsaved pending strokes on this page
+    const pending = pendingInkByPage[state.pageOrd];
+    if (pending && pending.length > 0) {
+      const res = hitTestStrokesForErase(pending, segStart, segEnd, radius);
+      if (res.removedIds.length > 0) {
+        const nextPending = { ...pendingInkByPage };
+        if (res.kept.length === 0) delete nextPending[state.pageOrd];
+        else nextPending[state.pageOrd] = res.kept;
+        pendingInkByPage = nextPending;
+      }
+    }
+
+    // 2. Mark hits against saved ink annotations for live preview + commit on pointerup
+    for (const ann of annotations) {
+      if (ann.page_ord !== state.pageOrd || ann.kind !== 'ink' || !ann.strokes?.length) continue;
+      const remaining = ann.strokes.filter((s) => !state.erasedIds.has(s.id));
+      if (remaining.length === 0) continue;
+      const res = hitTestStrokesForErase(remaining, segStart, segEnd, radius);
+      if (res.removedIds.length > 0) {
+        for (const id of res.removedIds) {
+          state.erasedIds.add(id);
+        }
+        state.touchedAnnIds.add(ann.id);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      erasedPreviewIds = new Set(state.erasedIds);
+    }
+  }
+
+  function handleInkPointerMove(pageOrd: number, e: PointerEvent) {
+    if (!inkMode) return;
+    const overlay = e.currentTarget as HTMLElement;
+
+    if (activeEraser && activeEraser.pageOrd === pageOrd && activeEraser.pointerId === e.pointerId) {
+      e.preventDefault();
+      const events =
+        typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
+      const list = events.length > 0 ? events : [e];
+      for (const ev of list) {
+        const pt = pointerToCanonical(overlay, ev);
+        if (!pt) continue;
+        applyEraserSegment(activeEraser, activeEraser.lastCanonical, pt);
+        activeEraser.lastCanonical = pt;
+      }
+      return;
+    }
+
+    if (
+      !activeInkStroke ||
+      activeInkStroke.pageOrd !== pageOrd ||
+      activeInkStroke.pointerId !== e.pointerId
+    ) {
+      return;
+    }
+    e.preventDefault();
+
+    const events =
+      typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
+    const list = events.length > 0 ? events : [e];
+    const pts = activeInkStroke.stroke.points;
+    let added = false;
+
+    for (const ev of list) {
+      const pt = pointerToCanonical(overlay, ev);
+      if (!pt) continue;
+      const prev = pts[pts.length - 1];
+      const dx = pt[0] - prev[0];
+      const dy = pt[1] - prev[1];
+      if (dx * dx + dy * dy < 0.0000025) continue;
+      const pressure =
+        ev.pointerType === 'pen' && ev.pressure > 0
+          ? Math.max(0.15, Math.min(1, ev.pressure))
+          : 0.55;
+      pts.push([pt[0], pt[1], pressure]);
+      added = true;
+    }
+
+    if (added) {
+      activeInkStroke = {
+        ...activeInkStroke,
+        stroke: { ...activeInkStroke.stroke, points: pts },
+      };
+    }
+  }
+
+  function handleInkPointerUp(pageOrd: number, e: PointerEvent) {
+    const overlay = e.currentTarget as HTMLElement;
+    try {
+      overlay.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+
+    if (activeEraser && activeEraser.pageOrd === pageOrd && activeEraser.pointerId === e.pointerId) {
+      const done = activeEraser;
+      activeEraser = null;
+      const activeFid = fileId;
+      const aspect = pageAspectRatio(pageOrd);
+
+      if (done.touchedAnnIds.size > 0) {
+        inkSavingPromise = inkSavingPromise
+          .then(async () => {
+            for (const annId of done.touchedAnnIds) {
+              const ann = annotations.find((a) => a.id === annId);
+              if (!ann || ann.kind !== 'ink') continue;
+              const kept = (ann.strokes ?? []).filter((s) => !done.erasedIds.has(s.id));
+              if (kept.length === 0) {
+                // Strictly delete emptied ink notes so zero ghost rows remain (keeps `hasNotes` accurate!)
+                await api.deleteFileAnnotation(ann.id);
+              } else {
+                const nextRect = computeStrokesBoundingRect(kept);
+                const preview = renderInkPreviewDataUrl(kept, aspect);
+                await api.updateFileAnnotation(ann.id, {
+                  strokes: kept,
+                  rects: nextRect ? [nextRect] : ann.rects,
+                  image_data_url: preview,
+                });
+              }
+            }
+            erasedPreviewIds = new Set();
+            if (!destroyed && activeFid === fileId) {
+              await refreshAnnotations(activeFid);
+              onAnnotationsChanged?.();
+            }
+          })
+          .catch((err) => {
+            erasedPreviewIds = new Set();
+            onStatusMessage?.(`Errore gomma: ${String(err)}`);
+          });
+      } else {
+        erasedPreviewIds = new Set();
+      }
+      return;
+    }
+
+    if (
+      !activeInkStroke ||
+      activeInkStroke.pageOrd !== pageOrd ||
+      activeInkStroke.pointerId !== e.pointerId
+    ) {
+      return;
+    }
+
+    const finished = activeInkStroke.stroke;
+    activeInkStroke = null;
+    const simplified: InkStroke = {
+      ...finished,
+      points: simplifyStrokePoints(finished.points),
+    };
+    if (simplified.points.length === 0) return;
+
+    const existing = pendingInkByPage[pageOrd] ?? [];
+    pendingInkByPage = {
+      ...pendingInkByPage,
+      [pageOrd]: [...existing, simplified],
+    };
+    inkUndoStack = [...inkUndoStack.slice(-39), { kind: 'draw', pageOrd, stroke: simplified }];
+    inkRedoStack = [];
+    scheduleInkFlush(pageOrd);
+  }
+
+  async function handleInkUndo() {
+    if (inkUndoStack.length === 0) return;
+    const last = inkUndoStack[inkUndoStack.length - 1];
+    inkUndoStack = inkUndoStack.slice(0, -1);
+    inkRedoStack = [...inkRedoStack.slice(-39), last];
+
+    // 1. Check if stroke is still pending in local buffer
+    const pending = pendingInkByPage[last.pageOrd];
+    if (pending && pending.some((s) => s.id === last.stroke.id)) {
+      const kept = pending.filter((s) => s.id !== last.stroke.id);
+      const next = { ...pendingInkByPage };
+      if (kept.length === 0) delete next[last.pageOrd];
+      else next[last.pageOrd] = kept;
+      pendingInkByPage = next;
+      return;
+    }
+
+    // 2. Otherwise remove stroke from persisted SQLite annotation (or delete annotation if empty!)
+    await inkSavingPromise;
+    const owner = annotations.find(
+      (a) => a.page_ord === last.pageOrd && a.kind === 'ink' && a.strokes?.some((s) => s.id === last.stroke.id)
+    );
+    if (!owner) return;
+    const kept = (owner.strokes ?? []).filter((s) => s.id !== last.stroke.id);
+    if (kept.length === 0) {
+      await api.deleteFileAnnotation(owner.id);
+    } else {
+      const nextRect = computeStrokesBoundingRect(kept);
+      const preview = renderInkPreviewDataUrl(kept, pageAspectRatio(last.pageOrd));
+      await api.updateFileAnnotation(owner.id, {
+        strokes: kept,
+        rects: nextRect ? [nextRect] : owner.rects,
+        image_data_url: preview,
+      });
+    }
+    await refreshAnnotations(fileId);
+    onAnnotationsChanged?.();
+  }
+
+  async function handleInkRedo() {
+    if (inkRedoStack.length === 0) return;
+    const item = inkRedoStack[inkRedoStack.length - 1];
+    inkRedoStack = inkRedoStack.slice(0, -1);
+    inkUndoStack = [...inkUndoStack.slice(-39), item];
+    const existing = pendingInkByPage[item.pageOrd] ?? [];
+    pendingInkByPage = {
+      ...pendingInkByPage,
+      [item.pageOrd]: [...existing, item.stroke],
+    };
+    scheduleInkFlush(item.pageOrd);
+  }
+
+  async function handleUpdateAnnotation(
+    id: number,
+    noteMarkdown: string,
+    color?: string,
+    inkTranscript?: string | null
+  ) {
     await api.updateFileAnnotation(id, {
       note_markdown: noteMarkdown,
       color: color ?? null,
+      ...(inkTranscript !== undefined ? { ink_transcript: inkTranscript } : {}),
     });
     await refreshAnnotations(fileId);
+    onAnnotationsChanged?.();
   }
 
   async function handleDeleteAnnotation(id: number) {
@@ -1336,6 +1828,13 @@
     snipMode = false;
     snipDrag = null;
     snipPopover = null;
+    void flushAllPendingInk();
+    inkMode = false;
+    activeInkStroke = null;
+    activeEraser = null;
+    erasedPreviewIds = new Set();
+    inkUndoStack = [];
+    inkRedoStack = [];
     clearLinkPreviewTimers();
     linkPreview = null;
     linkPreviewCache.clear();
@@ -1786,11 +2285,31 @@
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.shiftKey && e.key.toLowerCase() === 's') {
       e.preventDefault();
+      if (!snipMode && inkMode) {
+        toggleInkMode(false);
+      }
       snipMode = !snipMode;
       snipDrag = null;
       snipPopover = null;
       selectionPopover = null;
       return;
+    }
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      toggleInkMode();
+      return;
+    }
+    if (inkMode && mod && e.key.toLowerCase() === 'z') {
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      if (!inEditable) {
+        e.preventDefault();
+        if (e.shiftKey) void handleInkRedo();
+        else void handleInkUndo();
+        return;
+      }
     }
     if (mod && !e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
@@ -1817,6 +2336,8 @@
       } else if (snipMode) {
         snipMode = false;
         snipDrag = null;
+      } else if (inkMode) {
+        toggleInkMode(false);
       } else if (selectionPopover) {
         selectionPopover = null;
       } else if (showViewPopover) {
@@ -1846,9 +2367,28 @@
       });
       resizeObserver.observe(scrollEl);
     }
+    void listen<{ file_id: number | null; blake3_hash: string; annotation_id: number }>(
+      'papero://annotation-updated',
+      (ev) => {
+        if (destroyed) return;
+        const p = ev.payload;
+        if (p.file_id === fileId || (info?.blake3_hash && p.blake3_hash === info.blake3_hash)) {
+          void refreshAnnotations(fileId);
+          onAnnotationsChanged?.();
+        }
+      }
+    )
+      .then((unlisten) => {
+        if (destroyed) unlisten();
+        else unlistenAnnotationUpdated = unlisten;
+      })
+      .catch(() => {});
   });
 
   onDestroy(() => {
+    void flushAllPendingInk();
+    unlistenAnnotationUpdated?.();
+    unlistenAnnotationUpdated = null;
     flushReadingStateNow();
     destroyed = true;
     loadSeq++;
@@ -2086,8 +2626,22 @@
       </div>
     {/if}
 
-    <!-- Right-aligned discreet tools: Area Snip (⇧⌘S), Find (⌘F), View Options (Color/2-up/Rotate), Ask Doc (if LLM active), External -->
+    <!-- Right-aligned discreet tools: Handwritten Ink (⇧⌘D), Area Snip (⇧⌘S), Find (⌘F), View Options (Color/2-up/Rotate), Ask Doc (if LLM active), External -->
     <div class="group right-tools">
+      <button
+        type="button"
+        class="v-icon-btn"
+        class:active={inkMode}
+        title={tr(lang, 'inkModeTip')}
+        aria-label={tr(lang, 'inkModeTip')}
+        onclick={() => toggleInkMode()}
+      >
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+          <path d="m15 5 4 4" />
+        </svg>
+      </button>
+
       <button
         type="button"
         class="v-icon-btn"
@@ -2095,6 +2649,7 @@
         title={tr(lang, 'areaSnipTip')}
         aria-label={tr(lang, 'areaSnipTip')}
         onclick={() => {
+          if (!snipMode && inkMode) toggleInkMode(false);
           snipMode = !snipMode;
           snipDrag = null;
           snipPopover = null;
@@ -2237,6 +2792,97 @@
       {/if}
     </div>
   </div>
+
+  {#if inkMode}
+    <div class="ink-toolbar-banner" role="toolbar" aria-label={tr(lang, 'inkModeTip')}>
+      <div class="ink-seg">
+        <button
+          type="button"
+          class:active={inkTool === 'pen'}
+          onclick={() => selectInkTool('pen')}
+        >
+          ✎ {tr(lang, 'inkPenTool')}
+        </button>
+        <button
+          type="button"
+          class:active={inkTool === 'highlighter'}
+          onclick={() => selectInkTool('highlighter')}
+        >
+          🖍 {tr(lang, 'inkHighlighterTool')}
+        </button>
+        <button
+          type="button"
+          class:active={inkTool === 'eraser'}
+          onclick={() => selectInkTool('eraser')}
+        >
+          ⌫ {tr(lang, 'inkEraserTool')}
+        </button>
+      </div>
+
+      {#if inkTool !== 'eraser'}
+        <span class="ink-sep"></span>
+        <div class="ink-colors">
+          {#each INK_COLORS as c}
+            <button
+              type="button"
+              class="ink-dot"
+              class:selected={inkColor === c.id}
+              style="background: {c.hex};"
+              title={lang === 'en' ? c.labelEn : c.labelIt}
+              aria-label={lang === 'en' ? c.labelEn : c.labelIt}
+              onclick={() => (inkColor = c.id)}
+            ></button>
+          {/each}
+        </div>
+      {/if}
+
+      <span class="ink-sep"></span>
+      <div class="ink-seg">
+        <button type="button" class:active={inkSize === 'thin'} onclick={() => (inkSize = 'thin')}>
+          {tr(lang, 'inkThin')}
+        </button>
+        <button type="button" class:active={inkSize === 'medium'} onclick={() => (inkSize = 'medium')}>
+          {tr(lang, 'inkMedium')}
+        </button>
+        <button type="button" class:active={inkSize === 'thick'} onclick={() => (inkSize = 'thick')}>
+          {tr(lang, 'inkThick')}
+        </button>
+      </div>
+
+      <span class="ink-sep"></span>
+      <label class="ink-touch-chk" title={tr(lang, 'inkTouchScrollTip')}>
+        <input type="checkbox" bind:checked={inkTouchScrolls} />
+        <span>{tr(lang, 'inkTouchScrollLabel')}</span>
+      </label>
+
+      <span class="ink-sep"></span>
+      <button
+        type="button"
+        class="ink-mini-btn"
+        disabled={inkUndoStack.length === 0}
+        title={tr(lang, 'inkUndoTip')}
+        onclick={() => void handleInkUndo()}
+      >
+        ↶
+      </button>
+      <button
+        type="button"
+        class="ink-mini-btn"
+        disabled={inkRedoStack.length === 0}
+        title={tr(lang, 'inkRedoTip')}
+        onclick={() => void handleInkRedo()}
+      >
+        ↷
+      </button>
+      <button
+        type="button"
+        class="snip-banner-cancel"
+        onclick={() => toggleInkMode(false)}
+      >
+        {tr(lang, 'close')} (Esc)
+      </button>
+    </div>
+  {/if}
 
   {#if snipMode}
     <div class="snip-mode-banner" role="status">
@@ -2532,7 +3178,12 @@
           <ViewerAnnotationsPane
             {lang}
             {annotations}
-            onJump={(p, rects) => jumpToPage(p, rects, true)}
+            onJump={(p, rects) =>
+              jumpToPage(
+                p,
+                rotationDeg === 0 ? rects : rects.map((r) => canonicalRectToViewportRect(r, rotationDeg)),
+                true
+              )}
             onUpdateNote={handleUpdateAnnotation}
             onDelete={handleDeleteAnnotation}
             onExportMarkdown={handleExportAnnotationsMarkdown}
@@ -2561,6 +3212,9 @@
           {#each visibleSlots as slot (slot.pageOrd)}
             {@const pageAnns = annotationsByPage.get(slot.pageOrd) ?? []}
             {@const pageFindHits = searchMatchesByPage.get(slot.pageOrd) ?? []}
+            {@const pageInkAnns = pageAnns.filter((a) => a.kind === 'ink' && (a.strokes?.length ?? 0) > 0)}
+            {@const pagePendingStrokes = pendingInkByPage[slot.pageOrd] ?? []}
+            {@const pageLiveStroke = activeInkStroke?.pageOrd === slot.pageOrd ? activeInkStroke.stroke : null}
             <div
               id={`page-wrap-${fileId}-${slot.pageOrd}`}
               data-page-ord={slot.pageOrd}
@@ -2624,15 +3278,82 @@
               {#if pageAnns.length > 0}
                 <div class="annotation-layer">
                   {#each pageAnns as ann (ann.id)}
-                    {#each ann.rects as r}
-                      <div
-                        class="ann-rect ann-{ann.color}"
-                        class:ann-snip={ann.kind === 'snip'}
-                        style="left: {r.x * 100}%; top: {r.y * 100}%; width: {r.w * 100}%; height: {r.h * 100}%;"
-                      ></div>
-                    {/each}
+                    {#if ann.kind !== 'ink'}
+                      {#each ann.rects as r}
+                        <div
+                          class="ann-rect ann-{ann.color}"
+                          class:ann-snip={ann.kind === 'snip'}
+                          style="left: {r.x * 100}%; top: {r.y * 100}%; width: {r.w * 100}%; height: {r.h * 100}%;"
+                        ></div>
+                      {/each}
+                    {/if}
                   {/each}
                 </div>
+              {/if}
+
+              <!-- Saved & live vector handwritten ink annotations -->
+              {#if pageInkAnns.length > 0 || pagePendingStrokes.length > 0 || pageLiveStroke}
+                {@const shortSidePx = Math.min(slot.width, slot.height)}
+                {@const isNight = colorMode === 'night'}
+                <svg
+                  class="ink-layer"
+                  viewBox="0 0 1000 1000"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  {#each pageInkAnns as ann (ann.id)}
+                    {#each ann.strokes ?? [] as st (st.id)}
+                      {#if !erasedPreviewIds.has(st.id)}
+                        <path
+                          d={strokeToViewportSvgPath(st, rotationDeg)}
+                          fill="none"
+                          stroke={inkStrokeCssColor(st.color, isNight)}
+                          stroke-width={Math.max(1.2, st.width_norm * shortSidePx)}
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          stroke-opacity={st.tool === 'highlighter' ? 0.34 : 0.95}
+                          vector-effect="non-scaling-stroke"
+                        />
+                      {/if}
+                    {/each}
+                  {/each}
+                  {#each pagePendingStrokes as st (st.id)}
+                    <path
+                      d={strokeToViewportSvgPath(st, rotationDeg)}
+                      fill="none"
+                      stroke={inkStrokeCssColor(st.color, isNight)}
+                      stroke-width={Math.max(1.2, st.width_norm * shortSidePx)}
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-opacity={st.tool === 'highlighter' ? 0.34 : 0.95}
+                      vector-effect="non-scaling-stroke"
+                    />
+                  {/each}
+                  {#if pageLiveStroke}
+                    <path
+                      d={strokeToViewportSvgPath(pageLiveStroke, rotationDeg)}
+                      fill="none"
+                      stroke={inkStrokeCssColor(pageLiveStroke.color, isNight)}
+                      stroke-width={Math.max(1.2, pageLiveStroke.width_norm * shortSidePx)}
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-opacity={pageLiveStroke.tool === 'highlighter' ? 0.34 : 0.95}
+                      vector-effect="non-scaling-stroke"
+                    />
+                  {/if}
+                </svg>
+              {/if}
+
+              {#if inkMode}
+                <div
+                  class="ink-capture-overlay"
+                  class:touch-scroll={inkTouchScrolls}
+                  class:eraser-cursor={inkTool === 'eraser'}
+                  onpointerdown={(e) => handleInkPointerDown(slot.pageOrd, e)}
+                  onpointermove={(e) => handleInkPointerMove(slot.pageOrd, e)}
+                  onpointerup={(e) => handleInkPointerUp(slot.pageOrd, e)}
+                  onpointercancel={(e) => handleInkPointerUp(slot.pageOrd, e)}
+                ></div>
               {/if}
 
               {#if snipMode}
@@ -3121,6 +3842,103 @@
     z-index: 8;
     cursor: crosshair;
     touch-action: none;
+  }
+  .ink-layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 5;
+  }
+  .ink-capture-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 9;
+    cursor: crosshair;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .ink-capture-overlay.touch-scroll {
+    touch-action: pan-x pan-y pinch-zoom;
+  }
+  .ink-capture-overlay.eraser-cursor {
+    cursor: cell;
+  }
+  .ink-toolbar-banner {
+    position: absolute;
+    top: 44px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 10px;
+    background: var(--bg-panel);
+    border: 1px solid var(--accent);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+    font-size: 11.5px;
+    max-width: calc(100% - 24px);
+  }
+  .ink-seg {
+    display: flex;
+    gap: 2px;
+  }
+  .ink-seg button,
+  .ink-mini-btn {
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ink-seg button.active {
+    background: var(--accent);
+    color: #ffffff;
+    border-color: var(--accent);
+  }
+  .ink-mini-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  .ink-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border);
+  }
+  .ink-colors {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .ink-dot {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    padding: 0;
+    cursor: pointer;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+  }
+  .ink-dot.selected {
+    border-color: var(--text);
+    transform: scale(1.15);
+  }
+  .ink-touch-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
   }
   .snip-drag-box {
     position: absolute;

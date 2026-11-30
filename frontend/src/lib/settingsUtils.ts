@@ -84,6 +84,9 @@ export function sanitizeUiSettings(
       50,
       fallback.ocr_front_pages_count ?? 8
     ),
+    ink_transcription_mode:
+      draft.ink_transcription_mode ?? fallback.ink_transcription_mode ?? 'system_ocr',
+    ink_ocr_command: draft.ink_ocr_command?.trim() || null,
     check_updates_on_startup: draft.check_updates_on_startup ?? fallback.check_updates_on_startup ?? true,
     llm_max_passages: coerceClampedInt(
       draft.llm_max_passages,

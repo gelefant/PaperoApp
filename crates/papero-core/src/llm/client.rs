@@ -1104,6 +1104,75 @@ pub async fn convert_snip_image_to_latex(
     hint: Option<&str>,
     base_url_override: Option<&str>,
 ) -> Result<SnipLatexResult> {
+    let system_prompt = "You are an expert mathematical LaTeX and commutative-diagram OCR transcriber.\n\
+Convert the cropped mathematical formula, theorem statement, or diagram into accurate, compilable AMS-LaTeX.\n\
+Rules:\n\
+1. For standalone display equations, wrap in `$$...$$` (or `\\begin{aligned}...\\end{aligned}` inside `$$...$$`).\n\
+2. For commutative diagrams, output `\\begin{tikzcd}...\\end{tikzcd}`.\n\
+3. For mixed prose + math (e.g. a scanned Theorem or Definition), preserve the text verbatim and wrap inline math in `$...$` and display math in `$$...$$`.\n\
+4. Output ONLY the transcription without commentary, explanations, or surrounding ```latex code fences.";
+
+    let user_prompt = match hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => format!("Transcribe this cropped mathematical region into LaTeX ({h}):"),
+        None => "Transcribe this cropped mathematical region into LaTeX:".to_string(),
+    };
+
+    send_vision_transcription(
+        db,
+        config,
+        api_key,
+        document_id,
+        image_data_url,
+        system_prompt,
+        &user_prompt,
+        base_url_override,
+    )
+    .await
+}
+
+/// Optional Vision LLM transcription for handwritten ink annotations (prose + handwritten LaTeX math).
+/// Respects the exact same per-document/per-folder cloud exclusions and user consent checks.
+pub async fn transcribe_handwritten_ink_with_llm(
+    db: Option<&Database>,
+    config: &AppConfig,
+    api_key: Option<&SecretApiKey>,
+    document_id: i64,
+    image_data_url: &str,
+    base_url_override: Option<&str>,
+) -> Result<String> {
+    let system_prompt = "You are a precise handwriting and handwritten-math transcriber.\n\
+Transcribe ONLY the handwritten note/annotation visible in the image into clean plain text with inline LaTeX (`$...$`) for handwritten formulas.\n\
+Rules:\n\
+1. Preserve the original language of the handwriting (e.g., Italian or English).\n\
+2. If the image contains only non-textual marks (arrows, circles, stars, underlines), output an empty string.\n\
+3. Output ONLY the transcription with no commentary, prefixes, or code fences.";
+    let user_prompt = "Transcribe the handwritten note in this image:";
+
+    let res = send_vision_transcription(
+        db,
+        config,
+        api_key,
+        document_id,
+        image_data_url,
+        system_prompt,
+        user_prompt,
+        base_url_override,
+    )
+    .await?;
+    Ok(res.latex_markdown.trim().to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_vision_transcription(
+    db: Option<&Database>,
+    config: &AppConfig,
+    api_key: Option<&SecretApiKey>,
+    document_id: i64,
+    image_data_url: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    base_url_override: Option<&str>,
+) -> Result<SnipLatexResult> {
     let provider = config.llm_provider;
     if !provider.is_enabled() {
         return Err(CoreError::Config(
@@ -1137,19 +1206,6 @@ pub async fn convert_snip_image_to_latex(
 
     let (mime_type, raw_base64) = parse_snip_image_data_url(image_data_url)?;
     let full_data_url = format!("data:{mime_type};base64,{raw_base64}");
-
-    let system_prompt = "You are an expert mathematical LaTeX and commutative-diagram OCR transcriber.\n\
-Convert the cropped mathematical formula, theorem statement, or diagram into accurate, compilable AMS-LaTeX.\n\
-Rules:\n\
-1. For standalone display equations, wrap in `$$...$$` (or `\\begin{aligned}...\\end{aligned}` inside `$$...$$`).\n\
-2. For commutative diagrams, output `\\begin{tikzcd}...\\end{tikzcd}`.\n\
-3. For mixed prose + math (e.g. a scanned Theorem or Definition), preserve the text verbatim and wrap inline math in `$...$` and display math in `$$...$$`.\n\
-4. Output ONLY the transcription without commentary, explanations, or surrounding ```latex code fences.";
-
-    let user_prompt = match hint.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(h) => format!("Transcribe this cropped mathematical region into LaTeX ({h}):"),
-        None => "Transcribe this cropped mathematical region into LaTeX:".to_string(),
-    };
 
     let base = resolve_base_url(provider, Some(&config.llm_ollama_url), base_url_override);
     let is_local = base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost");
