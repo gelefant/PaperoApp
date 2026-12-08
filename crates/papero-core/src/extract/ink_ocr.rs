@@ -565,25 +565,87 @@ fn macos_vision_recognize_png(png_bytes: &[u8], preferred_lang: &str) -> Result<
 }
 
 #[cfg(target_os = "windows")]
-fn windows_recognize_ink(strokes: &[&InkStroke], page_aspect: f32, preferred_lang: &str) -> String {
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+struct WinInkJob {
+    strokes: Vec<InkStroke>,
+    page_aspect: f32,
+    preferred_lang: String,
+    reply_tx: std::sync::mpsc::SyncSender<String>,
+}
 
-    struct WinRtGuard(bool);
-    impl Drop for WinRtGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: Paired with a successful `RoInitialize` on this thread.
-                unsafe {
-                    RoUninitialize();
+#[cfg(target_os = "windows")]
+type WinInkSender = std::sync::Mutex<std::sync::mpsc::Sender<WinInkJob>>;
+
+#[cfg(target_os = "windows")]
+fn windows_ink_worker_sender() -> Option<&'static WinInkSender> {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+    static WORKER_TX: OnceLock<std::result::Result<WinInkSender, String>> = OnceLock::new();
+
+    let init = WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<WinInkJob>();
+        std::thread::Builder::new()
+            .name("papero-win-ink".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                // SAFETY: Permanently pin the process-wide MTA usage count >= 1 and bind this
+                // dedicated immortal worker thread to MTA without EVER calling `RoUninitialize()`.
+                // `windows-rs` caches `IAgileObject` activation factories statically via
+                // `FactoryCache` (`mem::forget`), and `RecognizeAsync` completion callbacks
+                // unwind on WinRT threadpool threads after signaling completion; calling
+                // `RoUninitialize()` drops MTA refcount to 0 and unloads `Windows.UI.Input.Inking.dll`
+                // / `inkobj.dll` / `Windows.Media.Ocr.dll`, causing `0xc0000005` (`STATUS_ACCESS_VIOLATION`).
+                let _ = unsafe { CoIncrementMTAUsage() };
+                let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+
+                while let Ok(job) = rx.recv() {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let refs: Vec<&InkStroke> = job.strokes.iter().collect();
+                        windows_recognize_ink_on_worker(&refs, job.page_aspect, &job.preferred_lang)
+                    }))
+                    .unwrap_or_default();
+                    let _ = job.reply_tx.send(outcome);
                 }
-            }
-        }
+            })
+            .map(|_| Mutex::new(tx))
+            .map_err(|e| format!("failed spawning Windows ink worker thread: {e}"))
+    });
+
+    init.as_ref().ok()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_recognize_ink(strokes: &[&InkStroke], page_aspect: f32, preferred_lang: &str) -> String {
+    if strokes.is_empty() {
+        return String::new();
     }
+    let Some(sender_mutex) = windows_ink_worker_sender() else {
+        return String::new();
+    };
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let job = WinInkJob {
+        strokes: strokes.iter().copied().cloned().collect(),
+        page_aspect,
+        preferred_lang: preferred_lang.to_string(),
+        reply_tx,
+    };
+    let sent = {
+        let tx = sender_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        tx.send(job).is_ok()
+    };
+    if !sent {
+        return String::new();
+    }
+    reply_rx.recv().unwrap_or_default()
+}
 
-    // SAFETY: Initializing WinRT MTA on a background worker thread; RPC_E_CHANGED_MODE is fine.
-    let ro_owned = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
-    let _guard = WinRtGuard(ro_owned);
-
+#[cfg(target_os = "windows")]
+fn windows_recognize_ink_on_worker(
+    strokes: &[&InkStroke],
+    page_aspect: f32,
+    preferred_lang: &str,
+) -> String {
     // Primary: Online stroke recognition via Windows.UI.Input.Inking (uses stroke order + direction!)
     if let Ok(text) = windows_ink_recognizer(strokes, page_aspect, preferred_lang) {
         let cleaned = clean_ocr_transcript(&text);
@@ -902,7 +964,19 @@ mod tests {
         assert!(empty.is_empty());
 
         let strokes = sample_letter_strokes();
-        let recognized = transcribe_ink_strokes(&strokes, 0.707, "en").unwrap();
+        let recognized = std::thread::spawn({
+            let strokes = strokes.clone();
+            move || transcribe_ink_strokes(&strokes, 0.707, "en").unwrap()
+        })
+        .join()
+        .unwrap();
+
+        // Exercise a second call from another ephemeral thread to verify cached OS/WinRT factories
+        let second = std::thread::spawn(move || transcribe_ink_strokes(&strokes, 0.707, "en").unwrap())
+            .join()
+            .unwrap();
+        let _ = second;
+
         #[cfg(target_os = "macos")]
         {
             let compact = recognized.replace(' ', "").to_ascii_uppercase();
