@@ -207,6 +207,18 @@ pub fn open_with_os_default(file_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn format_template_file_arg(file_path: &Path) -> String {
+    let raw = file_path.to_string_lossy();
+    let is_win_drive = raw.as_bytes().get(1) == Some(&b':')
+        && raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    let is_win_unc_or_verbatim = raw.starts_with(r"\\") || raw.starts_with("//");
+    if is_win_drive || is_win_unc_or_verbatim {
+        normalize_windows_shell_path(file_path)
+    } else {
+        raw.into_owned()
+    }
+}
+
 /// Splits a command template into argv tokens (respecting single/double quotes)
 /// and substitutes `{file}` and `{page}` directly as OS `Command::arg` arguments.
 pub fn build_template_argv(template: &str, file_path: &Path, page: u32) -> Result<Vec<String>> {
@@ -214,10 +226,7 @@ pub fn build_template_argv(template: &str, file_path: &Path, page: u32) -> Resul
     if tokens.is_empty() {
         return Err(CoreError::Extract("empty external command template".into()));
     }
-    #[cfg(target_os = "windows")]
-    let file_str = normalize_windows_shell_path(file_path);
-    #[cfg(not(target_os = "windows"))]
-    let file_str = file_path.to_string_lossy().into_owned();
+    let file_str = format_template_file_arg(file_path);
     let page_str = page.to_string();
 
     Ok(tokens
@@ -436,7 +445,7 @@ mod tests {
 
     #[test]
     fn template_supports_quoted_program_paths() {
-        let path = Path::new("C:\\books\\a.pdf");
+        let path = Path::new(r"\\?\C:\books\a.pdf");
         let argv = build_template_argv(
             "\"C:\\Program Files\\SumatraPDF\\SumatraPDF.exe\" -page {page} {file}",
             path,
