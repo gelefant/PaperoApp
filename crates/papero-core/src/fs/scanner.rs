@@ -105,6 +105,18 @@ pub fn rescan_sources(
     only_root_id: Option<&str>,
     control: Option<&ScanControl>,
 ) -> Result<ScanSummary> {
+    rescan_sources_with_vectors(db, bm25, &[], only_root_id, control)
+}
+
+/// Same as [`rescan_sources`], additionally removing deleted or modified passage keys from any
+/// supplied [`VectorIndex`] instances so HNSW indexes stay free of stale passage vectors.
+pub fn rescan_sources_with_vectors(
+    db: &Database,
+    bm25: Option<&Bm25Index>,
+    vector_indexes: &[& crate::index::vector::VectorIndex],
+    only_root_id: Option<&str>,
+    control: Option<&ScanControl>,
+) -> Result<ScanSummary> {
     let default_ctrl = ScanControl::new();
     let ctrl = control.unwrap_or(&default_ctrl);
 
@@ -278,9 +290,7 @@ pub fn rescan_sources(
             .num_threads(io_threads)
             .stack_size(8 * 1024 * 1024)
             .start_handler(|_| {
-                let _ = thread_priority::set_current_thread_priority(
-                    thread_priority::ThreadPriority::Min,
-                );
+                crate::ml::worker::lower_background_thread_priority();
             })
             .build()
             .map_err(|e| CoreError::Extract(format!("failed building hash pool: {e}")))?;
@@ -548,7 +558,7 @@ pub fn rescan_sources(
         tx.commit()?;
     }
 
-    // Apply deletions to Tantivy if an index handle was provided.
+    // Apply deletions to Tantivy and USearch vector indexes if handles were provided.
     if let Some(bm25_idx) = bm25 {
         if !tantivy_delete_passages.is_empty() || !tantivy_delete_docs.is_empty() {
             bm25_idx.delete_passages(&tantivy_delete_passages)?;
@@ -556,6 +566,11 @@ pub fn rescan_sources(
                 bm25_idx.delete_document(doc_id)?;
             }
             bm25_idx.commit()?;
+        }
+    }
+    if !tantivy_delete_passages.is_empty() {
+        for v_idx in vector_indexes {
+            let _ = v_idx.remove_keys(&tantivy_delete_passages);
         }
     }
 

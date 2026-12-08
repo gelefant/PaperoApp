@@ -328,39 +328,72 @@ pub fn transcribe_ink_with_custom_command(
         }
     };
 
+    // Drain stdout and stderr concurrently on background threads so verbose CLI output (>64 KB)
+    // can never deadlock the child process while we poll `try_wait()` with a 30s timeout.
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = err_pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+    let exit_status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     tracing::warn!(program = %program, "custom ink OCR command timed out after 30s");
                     return Ok(String::new());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 tracing::warn!(program = %program, error = %err, "custom ink OCR command wait failed");
                 return Ok(String::new());
             }
         }
-    }
+    };
 
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !exit_status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         tracing::debug!(
             program = %program,
-            status = ?output.status.code(),
+            status = ?exit_status.code(),
             stderr = %stderr.trim(),
             "custom ink OCR command returned non-zero status"
         );
         return Ok(String::new());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     Ok(clean_ocr_transcript(&stdout))
 }
 

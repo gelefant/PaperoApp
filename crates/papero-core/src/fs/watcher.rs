@@ -30,7 +30,12 @@ impl RootWatcher {
                     let mut paths = Vec::new();
                     for ev in events {
                         for p in &ev.paths {
-                            if detect_doc_format(p).is_some() {
+                            // Include directory/extensionless events so folder renames, moves, and
+                            // deletions inside a watched root trigger an incremental rescan cleanly.
+                            if detect_doc_format(p).is_some()
+                                || p.extension().is_none()
+                                || p.is_dir()
+                            {
                                 paths.push(p.clone());
                             }
                         }
@@ -44,7 +49,9 @@ impl RootWatcher {
 
         for r in roots {
             if r.is_dir() {
-                debouncer.watch(r, RecursiveMode::Recursive)?;
+                if let Err(err) = debouncer.watch(r, RecursiveMode::Recursive) {
+                    tracing::warn!(root = %r.display(), error = %err, "failed watching source root; continuing with remaining roots");
+                }
             }
         }
 

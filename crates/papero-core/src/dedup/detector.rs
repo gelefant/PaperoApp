@@ -1635,60 +1635,114 @@ pub fn list_duplicate_groups(db: &Database) -> Result<Vec<DuplicateGroupView>> {
 /// Merges duplicate group documents into `keep_document_id`, re-attaching all files/passages
 /// without touching any files on disk.
 pub fn merge_duplicate_group(db: &Database, group_id: i64, keep_document_id: i64) -> Result<()> {
-    let conn = db.writer();
-    let now = chrono::Utc::now().timestamp();
-    let tx = conn.unchecked_transaction()?;
+    merge_duplicate_group_with_bm25(db, None, group_id, keep_document_id)
+}
 
-    let member_docs: Vec<i64> = {
-        let mut st = tx.prepare(
-            "SELECT DISTINCT document_id FROM duplicate_group_members WHERE group_id = ?1",
-        )?;
-        let iter = st.query_map(params![group_id], |r| r.get(0))?;
-        iter.filter_map(std::result::Result::ok).collect()
-    };
+/// Same as [`merge_duplicate_group`], additionally updating `Bm25Index` so passages moved from
+/// merged-away documents are re-indexed under `keep_document_id` and old `document_id` terms are deleted.
+pub fn merge_duplicate_group_with_bm25(
+    db: &Database,
+    bm25: Option<&crate::index::bm25::Bm25Index>,
+    group_id: i64,
+    keep_document_id: i64,
+) -> Result<()> {
+    let mut removed_docs: Vec<i64> = Vec::new();
+    let mut moved_bm25_passages: Vec<crate::index::bm25::Bm25Passage> = Vec::new();
 
-    if !member_docs.contains(&keep_document_id) {
-        return Err(CoreError::NotFound(format!(
-            "document {keep_document_id} not in group {group_id}"
-        )));
-    }
+    {
+        let conn = db.writer();
+        let now = chrono::Utc::now().timestamp();
+        let tx = conn.unchecked_transaction()?;
 
-    for doc_id in member_docs {
-        if doc_id == keep_document_id {
-            continue;
+        let member_docs: Vec<i64> = {
+            let mut st = tx.prepare(
+                "SELECT DISTINCT document_id FROM duplicate_group_members WHERE group_id = ?1",
+            )?;
+            let iter = st.query_map(params![group_id], |r| r.get(0))?;
+            iter.filter_map(std::result::Result::ok).collect()
+        };
+
+        if !member_docs.contains(&keep_document_id) {
+            return Err(CoreError::NotFound(format!(
+                "document {keep_document_id} not in group {group_id}"
+            )));
         }
+
+        for doc_id in member_docs {
+            if doc_id == keep_document_id {
+                continue;
+            }
+            if bm25.is_some() {
+                let mut pst = tx.prepare(
+                    "SELECT p.id, p.file_id, f.root_id, p.text_content
+                     FROM passages p
+                     JOIN files f ON f.id = p.file_id
+                     WHERE p.document_id = ?1",
+                )?;
+                let rows = pst.query_map(params![doc_id], |r| {
+                    Ok(crate::index::bm25::Bm25Passage {
+                        passage_id: r.get::<_, i64>(0)? as u64,
+                        document_id: keep_document_id as u64,
+                        file_id: r.get::<_, i64>(1)? as u64,
+                        root_id: r.get(2)?,
+                        text_content: r.get(3)?,
+                    })
+                })?;
+                for row in rows {
+                    moved_bm25_passages.push(row?);
+                }
+            }
+            tx.execute(
+                "UPDATE files SET document_id = ?1 WHERE document_id = ?2",
+                params![keep_document_id, doc_id],
+            )?;
+            tx.execute(
+                "UPDATE passages SET document_id = ?1 WHERE document_id = ?2",
+                params![keep_document_id, doc_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO document_tags (document_id, tag_id)
+                 SELECT ?1, tag_id FROM document_tags WHERE document_id = ?2",
+                params![keep_document_id, doc_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO collection_documents (collection_id, document_id, position, added_at)
+                 SELECT collection_id, ?1, position, added_at FROM collection_documents WHERE document_id = ?2",
+                params![keep_document_id, doc_id],
+            )?;
+            tx.execute("DELETE FROM documents WHERE id = ?1", params![doc_id])?;
+            removed_docs.push(doc_id);
+        }
+
         tx.execute(
-            "UPDATE files SET document_id = ?1 WHERE document_id = ?2",
-            params![keep_document_id, doc_id],
+            "UPDATE duplicate_groups SET status = 'merged', resolved_at = ?1 WHERE id = ?2",
+            params![now, group_id],
         )?;
+        // Clean up any other pending groups that dropped below 2 distinct documents after the merge
         tx.execute(
-            "UPDATE passages SET document_id = ?1 WHERE document_id = ?2",
-            params![keep_document_id, doc_id],
+            "DELETE FROM duplicate_groups
+             WHERE group_level >= 2
+               AND status = 'pending'
+               AND id NOT IN (
+                   SELECT group_id FROM duplicate_group_members
+                   GROUP BY group_id HAVING COUNT(DISTINCT document_id) >= 2
+               )",
+            [],
         )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO document_tags (document_id, tag_id)
-             SELECT ?1, tag_id FROM document_tags WHERE document_id = ?2",
-            params![keep_document_id, doc_id],
-        )?;
-        tx.execute("DELETE FROM documents WHERE id = ?1", params![doc_id])?;
+        tx.commit()?;
     }
 
-    tx.execute(
-        "UPDATE duplicate_groups SET status = 'merged', resolved_at = ?1 WHERE id = ?2",
-        params![now, group_id],
-    )?;
-    // Clean up any other pending groups that dropped below 2 distinct documents after the merge
-    tx.execute(
-        "DELETE FROM duplicate_groups
-         WHERE group_level >= 2
-           AND status = 'pending'
-           AND id NOT IN (
-               SELECT group_id FROM duplicate_group_members
-               GROUP BY group_id HAVING COUNT(DISTINCT document_id) >= 2
-           )",
-        [],
-    )?;
-    tx.commit()?;
+    if let Some(bm25_idx) = bm25 {
+        if !removed_docs.is_empty() || !moved_bm25_passages.is_empty() {
+            for old_id in removed_docs {
+                bm25_idx.delete_document(old_id as u64)?;
+            }
+            if !moved_bm25_passages.is_empty() {
+                bm25_idx.add_passages(&moved_bm25_passages)?;
+            }
+            bm25_idx.commit()?;
+        }
+    }
     Ok(())
 }
 

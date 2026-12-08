@@ -2,8 +2,8 @@ use crate::commands::search::spawn_background_embedder;
 use crate::state::AppState;
 use papero_core::db::repos::docs::DocumentListItem;
 use papero_core::dedup::{
-    list_duplicate_groups, merge_duplicate_group, resolve_duplicate_group, run_duplicate_detection,
-    DuplicateGroupView, DuplicateReport,
+    list_duplicate_groups, merge_duplicate_group_with_bm25, resolve_duplicate_group,
+    run_duplicate_detection, DuplicateGroupView, DuplicateReport,
 };
 use papero_core::metadata::io::{import_bibtex, import_zotero_csl_json};
 use papero_core::metadata::models::DocumentMetadataView;
@@ -556,11 +556,16 @@ pub async fn merge_duplicates(
     keep_document_id: i64,
 ) -> Result<(), String> {
     let db = Arc::clone(&state.db);
+    let bm25 = Arc::clone(&state.bm25);
     tokio::task::spawn_blocking(move || {
-        merge_duplicate_group(&db, group_id, keep_document_id).map_err(|e| e.to_string())
+        merge_duplicate_group_with_bm25(&db, Some(&bm25), group_id, keep_document_id)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
+    if let Ok(mut rel_cache) = state.relations_scan_cache.lock() {
+        rel_cache.clear();
+    }
     state.schedule_auto_backup();
     Ok(())
 }

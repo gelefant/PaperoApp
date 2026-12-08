@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { open as openFileDialog, save as saveFileDialog } from '@tauri-apps/plugin-dialog';
   import { api } from './lib/api';
   import { normalizeLang, tr } from './lib/i18n';
@@ -154,6 +155,8 @@
   let unlistenDuplicates: UnlistenFn | null = null;
   let unlistenEmbed: UnlistenFn | null = null;
   let unlistenBibtexSync: UnlistenFn | null = null;
+  let unlistenCloseTab: UnlistenFn | null = null;
+  let lastCloseTabShortcutAt = 0;
   let appDestroyed = false;
   let fsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let docsReqSeq = 0;
@@ -405,6 +408,13 @@
       allDocuments = all;
     } else {
       documents = allDocuments;
+    }
+    if (selectedDocIds.length > 0) {
+      const visibleIds = new Set(documents.map((d) => d.document_id));
+      const pruned = selectedDocIds.filter((id) => visibleIds.has(id));
+      if (pruned.length !== selectedDocIds.length) {
+        selectedDocIds = pruned;
+      }
     }
   }
 
@@ -658,6 +668,17 @@
     }
   }
 
+  function closeActiveViewerTabFromShortcut() {
+    const now = Date.now();
+    if (now - lastCloseTabShortcutAt < 60) return;
+    lastCloseTabShortcutAt = now;
+    if (viewerTabs.closeFocusedTab()) {
+      if (viewerTabs.tabs.length === 0 && layout.zenMode) {
+        handleToggleZenMode();
+      }
+    }
+  }
+
   function handleToggleZenMode() {
     if (!layout.toggleZenMode(viewerTabs.tabs.length > 0)) {
       scanStatusText =
@@ -799,6 +820,17 @@
         run: () => void handleCreateBackup(),
       },
     ];
+    if (viewerTabs.tabs.length > 0) {
+      list.unshift({
+        id: 'close-tab',
+        label:
+          lang === 'en'
+            ? 'Close active viewer tab'
+            : 'Chiudi scheda aperta del visualizzatore',
+        hint: '⌘W',
+        run: () => closeActiveViewerTabFromShortcut(),
+      });
+    }
     if (selectedDocId !== null) {
       const docId = selectedDocId;
       list.unshift({
@@ -1243,6 +1275,17 @@
 
   onMount(async () => {
     if (detachedFileId !== null) return;
+    listen('papero://close-active-tab', () => {
+      if (!appDestroyed) {
+        closeActiveViewerTabFromShortcut();
+      }
+    })
+      .then((un) => {
+        if (appDestroyed) un();
+        else unlistenCloseTab = un;
+      })
+      .catch(() => {});
+
     const [cfg, pr, ml, ocr, emb] = await Promise.all([
       api.getUiSettings(),
       api.listExternalPresets(),
@@ -1354,6 +1397,7 @@
     unlistenDuplicates?.();
     unlistenEmbed?.();
     unlistenBibtexSync?.();
+    unlistenCloseTab?.();
   });
 
   async function handleAddFolder() {
@@ -1967,8 +2011,18 @@
   }
 
   function handleGlobalKeydown(e: KeyboardEvent) {
-    if (detachedFileId !== null) return;
     const mod = e.metaKey || e.ctrlKey;
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'w') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (detachedFileId !== null) {
+        void getCurrentWebviewWindow().close();
+      } else {
+        closeActiveViewerTabFromShortcut();
+      }
+      return;
+    }
+    if (e.defaultPrevented || detachedFileId !== null) return;
     const target = e.target as HTMLElement | null;
     const inEditable =
       target !== null &&
@@ -2437,14 +2491,25 @@
   }
 
   async function handleOpenSideBySide(members: DuplicateFileMember[]) {
-    if (settings?.viewer_open_in_separate_window) {
-      await api.saveUiSettings({ ...settings, viewer_open_in_separate_window: false });
-      settings = { ...settings, viewer_open_in_separate_window: false };
-    }
-    for (const m of members) {
-      if (m.is_available) {
-        await openInViewer(m.file_id, m.title, m.format, 1);
-      }
+    const avail = members.filter((m) => m.is_available);
+    if (avail.length === 0) return;
+    const first = avail[0];
+    viewerTabs.openInPrimary({
+      fileId: first.file_id,
+      documentId: first.document_id,
+      title: first.title,
+      format: first.format,
+      pageOrd: 1,
+    });
+    if (avail.length >= 2) {
+      const second = avail[1];
+      viewerTabs.openInSplit({
+        fileId: second.file_id,
+        documentId: second.document_id,
+        title: second.title,
+        format: second.format,
+        pageOrd: 1,
+      });
     }
   }
 </script>
@@ -3214,6 +3279,7 @@
   }
   .left-pane {
     flex-shrink: 0;
+    max-width: 55vw;
     background: var(--bg-panel);
     overflow: hidden;
   }
@@ -3224,6 +3290,7 @@
   }
   .inspector-pane {
     flex-shrink: 0;
+    max-width: 45vw;
     overflow: hidden;
   }
   .pane-resizer {

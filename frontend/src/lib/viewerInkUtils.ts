@@ -1,4 +1,17 @@
-import type { FileAnnotation, InkColor, InkStroke, NormalizedRect } from './types';
+import type {
+  FileAnnotation,
+  InkColor,
+  InkStroke,
+  NormalizedRect,
+  TextNoteFontFamily,
+} from './types';
+
+export type TextBoxCorner = 'nw' | 'ne' | 'sw' | 'se';
+
+export const MIN_TEXT_BOX_W = 0.08;
+export const MIN_TEXT_BOX_H = 0.032;
+export const DEFAULT_TEXT_BOX_W = 0.28;
+export const DEFAULT_TEXT_BOX_H = 0.095;
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -84,6 +97,140 @@ export function canonicalRectToViewportRect(
     w: Math.max(0.004, Math.min(1, maxX - minX)),
     h: Math.max(0.004, Math.min(1, maxY - minY)),
   };
+}
+
+/**
+ * Converts a viewport-space `NormalizedRect` on a rotated page back into canonical unrotated (`0°`) page space.
+ */
+export function viewportRectToCanonicalRect(
+  rect: NormalizedRect,
+  rotationDeg: number
+): NormalizedRect {
+  const corners: [number, number][] = [
+    viewportToCanonicalPoint(rect.x, rect.y, rotationDeg),
+    viewportToCanonicalPoint(rect.x + rect.w, rect.y, rotationDeg),
+    viewportToCanonicalPoint(rect.x, rect.y + rect.h, rotationDeg),
+    viewportToCanonicalPoint(rect.x + rect.w, rect.y + rect.h, rotationDeg),
+  ];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [px, py] of corners) {
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+  }
+  return {
+    x: clamp01(minX),
+    y: clamp01(minY),
+    w: Math.max(0.004, Math.min(1, maxX - minX)),
+    h: Math.max(0.004, Math.min(1, maxY - minY)),
+  };
+}
+
+/**
+ * Normalizes a typed on-page note's bounding rect, smoothly upgrading legacy v0.6.1 `0.028x0.028` pin
+ * coordinates into a comfortable readable visual box without clipping off-page.
+ */
+export function resolveVisualNoteRect(rect?: NormalizedRect | null): NormalizedRect {
+  if (!rect) {
+    return { x: 0.56, y: 0.12, w: DEFAULT_TEXT_BOX_W, h: DEFAULT_TEXT_BOX_H };
+  }
+  if (rect.w <= 0.036 && rect.h <= 0.036) {
+    const w = DEFAULT_TEXT_BOX_W;
+    const h = DEFAULT_TEXT_BOX_H;
+    return {
+      x: Math.max(0.01, Math.min(0.99 - w, rect.x)),
+      y: Math.max(0.01, Math.min(0.99 - h, rect.y)),
+      w,
+      h,
+    };
+  }
+  const w = Math.max(MIN_TEXT_BOX_W, Math.min(0.98, rect.w));
+  const h = Math.max(MIN_TEXT_BOX_H, Math.min(0.98, rect.h));
+  return {
+    x: Math.max(0.005, Math.min(0.995 - w, rect.x)),
+    y: Math.max(0.005, Math.min(0.995 - h, rect.y)),
+    w,
+    h,
+  };
+}
+
+/**
+ * Resizes a viewport-space `NormalizedRect` by dragging one of its 4 corners (`nw`, `ne`, `sw`, `se`),
+ * keeping the opposite corner pinned and enforcing minimum readable dimensions inside `[0.005, 0.995]`.
+ */
+export function computeCornerResizedRect(
+  startRect: NormalizedRect,
+  corner: TextBoxCorner,
+  dxNorm: number,
+  dyNorm: number,
+  minW = MIN_TEXT_BOX_W,
+  minH = MIN_TEXT_BOX_H
+): NormalizedRect {
+  let left = startRect.x;
+  let top = startRect.y;
+  let right = startRect.x + startRect.w;
+  let bottom = startRect.y + startRect.h;
+
+  if (corner === 'nw' || corner === 'sw') {
+    left = Math.max(0.005, Math.min(right - minW, left + dxNorm));
+  } else {
+    right = Math.min(0.995, Math.max(left + minW, right + dxNorm));
+  }
+
+  if (corner === 'nw' || corner === 'ne') {
+    top = Math.max(0.005, Math.min(bottom - minH, top + dyNorm));
+  } else {
+    bottom = Math.min(0.995, Math.max(top + minH, bottom + dyNorm));
+  }
+
+  return {
+    x: left,
+    y: top,
+    w: Math.max(minW, right - left),
+    h: Math.max(minH, bottom - top),
+  };
+}
+
+/**
+ * Moves a viewport-space `NormalizedRect` by `(dxNorm, dyNorm)` clamped cleanly within page boundaries.
+ */
+export function computeMovedRect(
+  startRect: NormalizedRect,
+  dxNorm: number,
+  dyNorm: number
+): NormalizedRect {
+  const w = Math.min(0.99, startRect.w);
+  const h = Math.min(0.99, startRect.h);
+  return {
+    x: Math.max(0.005, Math.min(0.995 - w, startRect.x + dxNorm)),
+    y: Math.max(0.005, Math.min(0.995 - h, startRect.y + dyNorm)),
+    w,
+    h,
+  };
+}
+
+export function textNoteFontCssFamily(family?: TextNoteFontFamily | string | null): string {
+  switch (family) {
+    case 'serif':
+      return '"STIX Two Text", "Latin Modern Roman", Cambria, Georgia, "Times New Roman", serif';
+    case 'mono':
+      return '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    case 'hand':
+      return '"Bradley Hand", "Segoe Print", "Snell Roundhand", "URW Chancery L", cursive';
+    default:
+      return 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  }
+}
+
+export function textNoteCssColor(color: string, isNightMode = false): string {
+  if (color === 'yellow') {
+    return isNightMode ? '#fde047' : '#92400e';
+  }
+  return inkStrokeCssColor(color, isNightMode);
 }
 
 function pointToSegmentDistSq(
@@ -466,6 +613,9 @@ export function renderInkPreviewDataUrl(
     return canvas.toDataURL('image/png');
   } catch {
     return null;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 
@@ -488,6 +638,16 @@ export interface BoxRect {
 export interface PositionedWordBox {
   text: string;
   rect: BoxRect;
+}
+
+export function boxIntersectsAnyBox(box: BoxRect, targets: BoxRect[]): boolean {
+  if (box.right - box.left <= 0.5 || box.bottom - box.top <= 0.5) return false;
+  for (const t of targets) {
+    if (box.left < t.right && box.right > t.left && box.top < t.bottom && box.bottom > t.top) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -596,7 +756,7 @@ export function extractExactTextUnderStrokes(
     if (!rawText.trim()) continue;
     const sr = span.getBoundingClientRect();
     const spanBox: BoxRect = { left: sr.left, top: sr.top, right: sr.right, bottom: sr.bottom };
-    if (!wordOverlapsAnyBox(spanBox, strokeBoxes)) continue;
+    if (!boxIntersectsAnyBox(spanBox, strokeBoxes)) continue;
 
     // Walk individual word offsets inside the span's text nodes for exact word-level extraction
     let foundGranular = false;

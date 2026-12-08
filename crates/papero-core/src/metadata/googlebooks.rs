@@ -25,19 +25,30 @@ pub struct GoogleBooksClient {
     http: Client,
     limiter: SequentialRateLimiter,
     suspended_until: Mutex<Option<Instant>>,
+    encoded_api_key: Option<String>,
 }
 
 impl GoogleBooksClient {
     pub fn new(user_agent: String) -> Result<Self> {
         let http = Client::builder()
             .user_agent(user_agent)
+            .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(12))
             .build()
             .map_err(|e| CoreError::Network(format!("googlebooks client init: {e}")))?;
+        let encoded_api_key = load_secret_key(KEY_GOOGLEBOOKS_API)
+            .ok()
+            .flatten()
+            .map(|secret| {
+                url::form_urlencoded::byte_serialize(secret.expose().trim().as_bytes())
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
         Ok(Self {
             http,
             limiter: SequentialRateLimiter::new(Duration::from_millis(250)),
             suspended_until: Mutex::new(None),
+            encoded_api_key,
         })
     }
 
@@ -87,12 +98,9 @@ impl GoogleBooksClient {
                     "{GOOGLE_BOOKS_BASE}?q=isbn:{}&maxResults=3",
                     url::form_urlencoded::byte_serialize(isbn.as_bytes()).collect::<String>()
                 );
-                if let Ok(Some(secret)) = load_secret_key(KEY_GOOGLEBOOKS_API) {
+                if let Some(ref key) = self.encoded_api_key {
                     url.push_str("&key=");
-                    url.push_str(
-                        &url::form_urlencoded::byte_serialize(secret.expose().trim().as_bytes())
-                            .collect::<String>(),
-                    );
+                    url.push_str(key);
                 }
                 if let Ok((status, body)) = self.fetch_url(&url).await {
                     if status == 429 || status == 403 {
@@ -166,12 +174,9 @@ impl GoogleBooksClient {
                 "{GOOGLE_BOOKS_BASE}?q={}&printType=books&maxResults=5",
                 url::form_urlencoded::byte_serialize(q_expr.as_bytes()).collect::<String>()
             );
-            if let Ok(Some(secret)) = load_secret_key(KEY_GOOGLEBOOKS_API) {
+            if let Some(ref key) = self.encoded_api_key {
                 url.push_str("&key=");
-                url.push_str(
-                    &url::form_urlencoded::byte_serialize(secret.expose().trim().as_bytes())
-                        .collect::<String>(),
-                );
+                url.push_str(key);
             }
             let (status, text) = self.fetch_url(&url).await?;
             if status == 429 || status == 403 {

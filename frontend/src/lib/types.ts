@@ -732,6 +732,13 @@ export interface SnipLatexResult {
   usage: LlmUsage;
 }
 
+export type TextNoteFontFamily = 'sans' | 'serif' | 'mono' | 'hand';
+
+export interface TextNoteStyle {
+  font_family?: TextNoteFontFamily;
+  font_size_pt?: number;
+}
+
 export interface FileAnnotation {
   id: number;
   blake3_hash: string;
@@ -745,6 +752,7 @@ export interface FileAnnotation {
   strokes?: InkStroke[];
   ink_transcript?: string;
   context_text?: string;
+  text_style?: TextNoteStyle | null;
   created_at: number;
   updated_at: number;
 }
@@ -760,6 +768,7 @@ export interface NewFileAnnotation {
   strokes?: InkStroke[];
   ink_transcript?: string;
   context_text?: string;
+  text_style?: TextNoteStyle | null;
 }
 
 export interface UpdateFileAnnotation {
@@ -771,6 +780,7 @@ export interface UpdateFileAnnotation {
   strokes?: InkStroke[] | null;
   ink_transcript?: string | null;
   context_text?: string | null;
+  text_style?: TextNoteStyle | null;
 }
 
 export interface AnnotationSearchHit {

@@ -261,6 +261,7 @@
     });
   }
 
+  let lastContainerWidth = 0;
   $effect(() => {
     const el = rowsEl;
     if (!el) return;
@@ -268,6 +269,7 @@
       if (el.clientHeight > 0) {
         viewportHeight = el.clientHeight;
       }
+      lastContainerWidth = el.clientWidth;
       scrollTop = el.scrollTop;
     });
     rowsResizeObserver?.disconnect();
@@ -275,6 +277,14 @@
       for (const ent of entries) {
         if (ent.contentRect.height > 0) {
           viewportHeight = ent.contentRect.height;
+        }
+        const nextW = ent.contentRect.width;
+        if (nextW > 0 && Math.abs(nextW - lastContainerWidth) > 2) {
+          lastContainerWidth = nextW;
+          if (measuredHeights.size > 0) {
+            measuredHeights.clear();
+            heightRevision++;
+          }
         }
       }
     });
@@ -605,6 +615,7 @@
                   : lang === 'en'
                     ? 'Add to starred'
                     : 'Aggiungi ai preferiti'}
+                ondblclick={(e) => e.stopPropagation()}
                 onclick={(e) => {
                   e.stopPropagation();
                   onToggleStarred(doc.document_id, !doc.is_starred);
@@ -625,6 +636,7 @@
                   aria-label={doc.metadata_verified
                     ? tr(lang, 'unmarkVerifiedTip')
                     : tr(lang, 'markVerifiedTip')}
+                  ondblclick={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     onToggleVerified(doc.document_id, !doc.metadata_verified);

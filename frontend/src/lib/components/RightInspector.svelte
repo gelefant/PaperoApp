@@ -198,43 +198,63 @@
 
   $effect(() => {
     if (!meta) return;
-    workType = meta.work_type || 'article';
-    title = meta.title || '';
-    authorsText = formatAuthorsForInput(meta.authors);
-    yearStr = meta.year !== null && meta.year !== undefined ? String(meta.year) : '';
-    journalAbbrev = meta.journal_abbrev ?? '';
-    journalFull = meta.journal_full ?? '';
-    booktitle = meta.booktitle ?? '';
-    series = meta.series ?? '';
-    volume = meta.volume ?? '';
-    issueNumber = meta.issue_number ?? '';
-    pages = meta.pages ?? '';
-    edition = meta.edition ?? '';
-    publisher = meta.publisher ?? '';
-    address = meta.address ?? '';
-    doi = meta.doi ?? '';
-    arxivId = meta.arxiv_id ?? '';
-    mrNumber = meta.mr_number ?? '';
-    mrReviewer = meta.mr_reviewer ?? '';
-    zblNumber = meta.zbl_number ?? '';
-    isbn = meta.isbn ?? '';
-    issn = meta.issn ?? '';
-    url = meta.url ?? '';
-    mscPrimary = meta.msc_primary ?? '';
-    mscSecondaryText = meta.msc_secondary.join(', ');
-    abstractText = meta.abstract_text ?? '';
-    citationKeyOverride = meta.citation_key_override ?? '';
-    tagsText = meta.tags.join(', ');
-    excludeFromCloud = meta.exclude_from_cloud_llm;
     const nextLocked = meta.manual_locked_fields.filter(
       (f) => f !== 'tags' && f !== 'exclude_from_cloud_llm'
     );
-    lockedFields = nextLocked;
-    if (meta.document_id !== lastDocId) {
+    const isDocSwitch = meta.document_id !== lastDocId;
+    const hasUnsavedEdits = !isDocSwitch && (touched.length > 0 || locksModified);
+
+    if (!hasUnsavedEdits) {
+      workType = meta.work_type || 'article';
+      title = meta.title || '';
+      authorsText = formatAuthorsForInput(meta.authors);
+      yearStr = meta.year !== null && meta.year !== undefined ? String(meta.year) : '';
+      journalAbbrev = meta.journal_abbrev ?? '';
+      journalFull = meta.journal_full ?? '';
+      booktitle = meta.booktitle ?? '';
+      series = meta.series ?? '';
+      volume = meta.volume ?? '';
+      issueNumber = meta.issue_number ?? '';
+      pages = meta.pages ?? '';
+      edition = meta.edition ?? '';
+      publisher = meta.publisher ?? '';
+      address = meta.address ?? '';
+      doi = meta.doi ?? '';
+      arxivId = meta.arxiv_id ?? '';
+      mrNumber = meta.mr_number ?? '';
+      mrReviewer = meta.mr_reviewer ?? '';
+      zblNumber = meta.zbl_number ?? '';
+      isbn = meta.isbn ?? '';
+      issn = meta.issn ?? '';
+      url = meta.url ?? '';
+      mscPrimary = meta.msc_primary ?? '';
+      mscSecondaryText = meta.msc_secondary.join(', ');
+      abstractText = meta.abstract_text ?? '';
+      citationKeyOverride = meta.citation_key_override ?? '';
+      tagsText = meta.tags.join(', ');
+      excludeFromCloud = meta.exclude_from_cloud_llm;
+      lockedFields = nextLocked;
+      locksModified = false;
+      touched = [];
+    } else {
+      if (!touched.includes('tags')) {
+        tagsText = meta.tags.join(', ');
+      }
+      if (!touched.includes('exclude_from_cloud_llm')) {
+        excludeFromCloud = meta.exclude_from_cloud_llm;
+      }
+      if (!touched.includes('msc_primary')) {
+        mscPrimary = meta.msc_primary ?? '';
+      }
+    }
+
+    if (isDocSwitch) {
       lastDocId = meta.document_id;
       overwriteQueryFields = !nextLocked.includes('title') && !nextLocked.includes('authors');
       saveFeedback = '';
       saveError = '';
+      altFormulaFeedback = '';
+      copyFeedback = '';
       smartPasteInput = '';
       relations = null;
       const req = ++relationsReqSeq;
@@ -245,13 +265,10 @@
           if (req === relationsReqSeq) relations = rel;
         })
         .catch(() => {});
-    } else if (nextLocked.includes('title') || nextLocked.includes('authors')) {
+    } else if (!hasUnsavedEdits && (nextLocked.includes('title') || nextLocked.includes('authors'))) {
       overwriteQueryFields = false;
     }
-    locksModified = false;
-    touched = [];
     bibPreview = meta.raw_mrlookup_bibtex ?? '';
-    copyFeedback = '';
   });
 
   function touch(field: string, currentValue?: string | number | null) {
@@ -1550,12 +1567,14 @@
     display: flex;
     flex-direction: column;
     height: 100%;
+    overflow-x: hidden;
     overflow-y: auto;
     padding: 10px 12px;
     background: var(--bg-panel);
     border-left: 1px solid var(--border);
     gap: 8px;
     font-size: 12px;
+    min-width: 0;
   }
   .inspector-header {
     display: flex;
@@ -1815,10 +1834,12 @@
   }
   .cand-title {
     font-weight: 600;
+    overflow-wrap: anywhere;
   }
   .cand-sub {
     font-size: 11px;
     color: var(--text-muted);
+    overflow-wrap: anywhere;
   }
   .cand-actions {
     display: flex;
@@ -1835,6 +1856,14 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    min-width: 0;
+  }
+  .fields-form input:not([type='checkbox']),
+  .fields-form select,
+  .fields-form textarea {
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
   }
   .fields-form label span,
   .field-label {
@@ -1908,7 +1937,7 @@
   }
   .two-col {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 6px;
   }
   .check-row {
@@ -1935,6 +1964,7 @@
     font-size: 11px;
     overflow-x: auto;
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .bib-label {
     font-size: 11px;

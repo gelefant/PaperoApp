@@ -368,9 +368,10 @@ pub async fn search_annotations_cmd(
         let models_ready = profile_is_ready(&st.paths.models_dir, profile);
 
         if ort_ready && models_ready && !query.trim().is_empty() {
+            let _pause = AppState::pause_embed_for_batch(&st);
             let models_dir = st.paths.models_dir.clone();
             let ort_lib = cfg.onnxruntime_lib_path.clone();
-            let threads = cfg.max_worker_threads.max(1);
+            let threads = cfg.max_worker_threads.clamp(2, 8);
             let models_dir_rr = models_dir.clone();
             let ort_lib_rr = ort_lib.clone();
 

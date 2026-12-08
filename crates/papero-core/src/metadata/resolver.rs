@@ -1895,9 +1895,6 @@ async fn gather_document_context_async(
                 let pdfium_lib = config.pdfium_lib_path.clone();
                 let djvused_bin = config.djvused_bin.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _ = thread_priority::set_current_thread_priority(
-                        thread_priority::ThreadPriority::Min,
-                    );
                     extract_front_matter_blocking(
                         &fmt,
                         &rp,
@@ -3718,13 +3715,21 @@ pub fn search_documents_metadata(
                 d.is_starred,
                 rs.last_opened_at,
                 rs.last_page_ord
-         FROM files f
-         JOIN documents d ON d.id = f.document_id
+         FROM documents d
+         JOIN files f ON f.id = (
+             SELECT f2.id
+             FROM files f2
+             JOIN source_roots sr2 ON sr2.id = f2.root_id
+             WHERE f2.document_id = d.id
+               AND sr2.is_enabled = 1
+               AND (?1 IS NULL OR f2.root_id = ?1)
+               AND (?2 IS NULL OR f2.format = ?2)
+             ORDER BY f2.is_available DESC, sr2.is_reachable DESC, f2.has_text_layer DESC, f2.id ASC
+             LIMIT 1
+         )
          JOIN source_roots sr ON sr.id = f.root_id
          LEFT JOIN file_reading_state rs ON rs.blake3_hash = f.blake3_hash
-         WHERE (?1 IS NULL OR f.root_id = ?1)
-           AND (?2 IS NULL OR f.format = ?2)
-           AND (?3 IS NULL OR d.year >= ?3)
+         WHERE (?3 IS NULL OR d.year >= ?3)
            AND (?4 IS NULL OR d.year <= ?4)
            AND (?5 IS NULL OR (
                 UPPER(COALESCE(d.msc_primary, '')) LIKE UPPER(?5) || '%'
@@ -3751,7 +3756,6 @@ pub fn search_documents_metadata(
            {reading_clause}
            {starred_clause}
            {recent_clause}
-         GROUP BY d.id
          ORDER BY {order_clause}"
     );
 

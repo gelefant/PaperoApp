@@ -177,6 +177,14 @@ fn serve_pdf_range(
             .unwrap();
     }
 
+    const MAX_UNRANGED_PDF_BYTES: u64 = 256 * 1024 * 1024;
+    if total_len > MAX_UNRANGED_PDF_BYTES {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PDF exceeds unranged transfer cap; use HTTP Range requests",
+        );
+    }
+
     let full = match read_file_range_at(&cached.file, 0, total_len as usize) {
         Ok(b) => b,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),

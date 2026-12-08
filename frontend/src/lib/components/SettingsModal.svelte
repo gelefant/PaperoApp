@@ -323,10 +323,15 @@
     inkOcrBatchMsg = '';
     try {
       // Save current ink OCR engine / custom command first so batch uses what's shown
-      await onSaveSettings({
-        ...draft,
-        polite_email: emailInput.trim() || null,
-      });
+      await onSaveSettings(
+        sanitizeUiSettings(
+          {
+            ...draft,
+            polite_email: emailInput.trim() || null,
+          },
+          settings
+        )
+      );
       const rep = await api.retranscribeAllInkAnnotations(onlyEmpty);
       if (rep.total === 0) {
         inkOcrBatchMsg =
@@ -405,37 +410,49 @@
     }
   }
 
+  let wasOpen = false;
   $effect(() => {
-    if (open) {
-      if (initialTab) {
+    if (!open) {
+      wasOpen = false;
+      return;
+    }
+    if (!wasOpen) {
+      wasOpen = true;
+      untrack(() => {
+        if (initialTab) {
+          activeTab = initialTab;
+        }
+        draft = {
+          ...settings,
+          metadata_source_priority: normalizeSourcePriority(settings.metadata_source_priority),
+        };
+        emailInput = settings.polite_email ?? '';
+        mlError = '';
+        statusNotice = '';
+        llmKeyInput = '';
+        llmModels = [];
+        llmMsg = '';
+        llmErr = '';
+        onRefreshMlStatus();
+        onRefreshOcrStatus?.();
+        void refreshStorageHealth();
+        api
+          .getLlmKeyStatus()
+          .then((st) => {
+            llmKeyStatus = st;
+          })
+          .catch(() => {});
+        api
+          .getInkOcrStatus()
+          .then((st) => {
+            inkOcrStatus = st;
+          })
+          .catch(() => {});
+      });
+    } else if (initialTab) {
+      untrack(() => {
         activeTab = initialTab;
-      }
-      draft = {
-        ...settings,
-        metadata_source_priority: normalizeSourcePriority(settings.metadata_source_priority),
-      };
-      emailInput = settings.polite_email ?? '';
-      mlError = '';
-      statusNotice = '';
-      llmKeyInput = '';
-      llmModels = [];
-      llmMsg = '';
-      llmErr = '';
-      onRefreshMlStatus();
-      onRefreshOcrStatus?.();
-      void refreshStorageHealth();
-      api
-        .getLlmKeyStatus()
-        .then((st) => {
-          llmKeyStatus = st;
-        })
-        .catch(() => {});
-      api
-        .getInkOcrStatus()
-        .then((st) => {
-          inkOcrStatus = st;
-        })
-        .catch(() => {});
+      });
     }
   });
 
@@ -875,7 +892,7 @@
                             <span class="root-warn-badge">{tr(lang, 'rootUnreachableBadge')}</span>
                           {/if}
                         </strong>
-                        <small class="mono">{root.root_path}</small>
+                        <small class="mono" title={root.root_path}>{root.root_path}</small>
                       </span>
                     </label>
                     <div class="root-actions">
@@ -1772,6 +1789,7 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
               <div class="sc-row"><kbd>Cmd/Ctrl + K</kbd> <span>{lang === 'en' ? 'Open global Command Palette' : 'Apri Command Palette globale'}</span></div>
               <div class="sc-row"><kbd>/</kbd> <span>{lang === 'en' ? 'Focus search bar' : 'Focus sulla barra di ricerca'}</span></div>
               <div class="sc-row"><kbd>Cmd/Ctrl + \</kbd> <span>{lang === 'en' ? 'Toggle Zen reading mode' : 'Attiva/disattiva modalità lettura Zen'}</span></div>
+              <div class="sc-row"><kbd>Cmd/Ctrl + W</kbd> <span>{lang === 'en' ? 'Close active PDF / DjVu viewer tab' : 'Chiudi scheda aperta del visualizzatore PDF / DjVu'}</span></div>
               <div class="sc-row"><kbd>Cmd/Ctrl + F</kbd> <span>{lang === 'en' ? 'Find inside open PDF / DjVu' : 'Trova nel documento aperto (PDF / DjVu)'}</span></div>
               <div class="sc-row"><kbd>Alt + ← / →</kbd> <span>{lang === 'en' ? 'Back / Forward jump history in viewer' : 'Indietro / Avanti nella cronologia di salto del viewer'}</span></div>
               <div class="sc-row"><kbd>Cmd/Ctrl + S</kbd> <span>{lang === 'en' ? 'Save metadata changes in Inspector' : 'Salva modifiche metadati nell’Ispettore'}</span></div>
@@ -1834,7 +1852,7 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
   .modal-body {
     flex: 1;
     display: grid;
-    grid-template-columns: 185px 1fr;
+    grid-template-columns: 185px minmax(0, 1fr);
     overflow: hidden;
   }
   .tab-nav {
@@ -1858,6 +1876,8 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
   }
   .tab-panel {
     padding: 14px 16px;
+    min-width: 0;
+    overflow-x: hidden;
     overflow-y: auto;
   }
   .form-grid {
@@ -1910,20 +1930,47 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
   }
   .roots-table li {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
+    gap: 8px 12px;
+    padding: 8px 10px;
     border: 1px solid var(--border);
     border-radius: 6px;
+    min-width: 0;
+    overflow: hidden;
+    box-sizing: border-box;
   }
   .roots-table li.unreachable-root {
     border-color: rgba(217, 119, 6, 0.55);
     background: rgba(245, 158, 11, 0.08);
   }
-  .roots-table li span {
+  .roots-table li > label.check {
+    flex: 1 1 220px;
+    min-width: 0;
+    align-items: flex-start;
+  }
+  .roots-table li > label.check > input {
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+  .roots-table li > label.check > span {
     display: flex;
     flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+  }
+  .roots-table li strong {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    line-height: 1.35;
+  }
+  .roots-table li small.mono {
+    overflow-wrap: anywhere;
+    word-break: break-all;
+    line-height: 1.35;
   }
   .root-warn-badge {
     display: inline !important;
@@ -1943,8 +1990,11 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
   .root-actions {
     display: flex;
     align-items: center;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
     flex-shrink: 0;
+    margin-left: auto;
+    max-width: 100%;
   }
   .cloud-excl {
     display: flex;

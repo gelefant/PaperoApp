@@ -10,7 +10,8 @@
     format?: string;
     annotations: FileAnnotation[];
     onJump: (pageOrd: number, rects: NormalizedRect[]) => void;
-    onCreatePageNote?: (pageOrd: number, noteMarkdown: string, color: string) => Promise<void>;
+    onStartVisualTextNote?: () => void;
+    onEditVisualTextNote?: (ann: FileAnnotation) => void;
     onUpdateNote: (
       id: number,
       noteMarkdown: string,
@@ -29,7 +30,8 @@
     format = 'pdf',
     annotations,
     onJump,
-    onCreatePageNote,
+    onStartVisualTextNote,
+    onEditVisualTextNote,
     onUpdateNote,
     onRetranscribeInk,
     onDelete,
@@ -45,10 +47,6 @@
   let exporting = $state(false);
   let exportingPdf = $state(false);
   let ocrBusyId = $state<number | null>(null);
-  let creatingNote = $state(false);
-  let newNoteDraft = $state('');
-  let newNoteColor = $state('blue');
-  let savingNew = $state(false);
 
   $effect(() => {
     if (annotations.length === 0 && filterText) {
@@ -56,19 +54,31 @@
     }
   });
 
+  const indexedAnnotations = $derived(
+    annotations.map((a) => ({
+      ann: a,
+      hay: foldMathDiacritics(
+        `${a.quoted_text} ${a.note_markdown} ${a.ink_transcript ?? ''} ${a.context_text ?? ''} ${a.kind} p.${a.page_ord}`
+      ),
+    }))
+  );
+
   const filtered = $derived.by(() => {
     const q = foldMathDiacritics(filterText).trim();
     if (!q) return annotations;
-    return annotations.filter((a) => {
-      const hay = foldMathDiacritics(
-        `${a.quoted_text} ${a.note_markdown} ${a.ink_transcript ?? ''} ${a.context_text ?? ''} ${a.kind} p.${a.page_ord}`
-      );
-      return hay.includes(q);
-    });
+    return indexedAnnotations.filter((item) => item.hay.includes(q)).map((item) => item.ann);
   });
 
+  function isVisualOnPageTextNote(a: FileAnnotation): boolean {
+    return a.kind === 'note' && !a.quoted_text.trim() && a.rects.length === 1;
+  }
+
   function startEdit(a: FileAnnotation) {
-    creatingNote = false;
+    if (isVisualOnPageTextNote(a) && onEditVisualTextNote) {
+      editingId = null;
+      onEditVisualTextNote(a);
+      return;
+    }
     editingId = a.id;
     draftNote = a.note_markdown;
     draftTranscript = a.ink_transcript ?? '';
@@ -83,18 +93,6 @@
       a.kind === 'ink' ? draftTranscript : undefined
     );
     editingId = null;
-  }
-
-  async function saveNewNote() {
-    if (!onCreatePageNote || savingNew || !newNoteDraft.trim()) return;
-    savingNew = true;
-    try {
-      await onCreatePageNote(currentPage, newNoteDraft.trim(), newNoteColor);
-      newNoteDraft = '';
-      creatingNote = false;
-    } finally {
-      savingNew = false;
-    }
   }
 
   async function triggerExport() {
@@ -137,15 +135,14 @@
 
 <div class="ann-pane">
   <div class="ann-head">
-    {#if onCreatePageNote}
+    {#if onStartVisualTextNote}
       <button
         type="button"
         class="add-note-btn"
-        class:active={creatingNote}
         title={tr(lang, 'addTypedNoteTip')}
         onclick={() => {
           editingId = null;
-          creatingNote = !creatingNote;
+          onStartVisualTextNote();
         }}
       >
         {tr(lang, 'addTypedNoteBtn')}
@@ -180,60 +177,6 @@
       {/if}
     {/if}
   </div>
-
-  {#if creatingNote && onCreatePageNote}
-    <div class="ann-card color-{newNoteColor} new-note-box">
-      <div class="ann-card-head">
-        <span class="ann-kind">{tr(lang, 'typedNoteComposerTitle')} · p. {currentPage}</span>
-      </div>
-      <div class="ann-editor">
-        <textarea
-          rows="3"
-          placeholder={tr(lang, 'snipNotePlaceholder')}
-          bind:value={newNoteDraft}
-          onkeydown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-              e.preventDefault();
-              void saveNewNote();
-            } else if (e.key === 'Escape') {
-              creatingNote = false;
-            }
-          }}
-        ></textarea>
-        {#if newNoteDraft.includes('$') || newNoteDraft.includes('\\')}
-          <div class="ann-live-preview">
-            <MathMarkdown text={newNoteDraft} compact={true} />
-          </div>
-        {/if}
-        <div class="ann-edit-bar">
-          <div class="color-dots">
-            {#each ['blue', 'yellow', 'green', 'pink', 'red', 'ink'] as c}
-              <button
-                type="button"
-                class="cdot dot-{c}"
-                class:selected={newNoteColor === c}
-                aria-label={c}
-                onclick={() => (newNoteColor = c)}
-              ></button>
-            {/each}
-          </div>
-          <div class="edit-btns">
-            <button type="button" class="mini" onclick={() => (creatingNote = false)}>
-              {tr(lang, 'cancel')}
-            </button>
-            <button
-              type="button"
-              class="mini primary"
-              disabled={savingNew || !newNoteDraft.trim()}
-              onclick={() => void saveNewNote()}
-            >
-              {tr(lang, 'save')}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  {/if}
 
   {#if filtered.length === 0}
     <div class="ann-empty">
@@ -391,11 +334,14 @@
     flex-direction: column;
     gap: 6px;
     height: 100%;
+    min-height: 0;
+    overflow: hidden;
   }
   .ann-head {
     display: flex;
     gap: 4px;
     align-items: center;
+    flex-shrink: 0;
   }
   .add-note-btn {
     padding: 3px 7px;
@@ -449,6 +395,9 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
   }
   .ann-card {
     border: 1px solid var(--border);
@@ -551,6 +500,7 @@
     color: var(--text-muted);
     line-height: 1.35;
     cursor: pointer;
+    overflow-wrap: anywhere;
   }
   .ann-transcript {
     font-size: 11.5px;
@@ -559,6 +509,11 @@
     display: flex;
     align-items: baseline;
     gap: 5px;
+    min-width: 0;
+  }
+  .ann-transcript > span:last-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .ann-meta-tag {
     font-size: 9px;
@@ -578,9 +533,12 @@
     color: var(--text-muted);
     line-height: 1.32;
     cursor: pointer;
+    overflow-wrap: anywhere;
   }
   .ann-note {
     padding-top: 2px;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .ann-editor {
     display: flex;

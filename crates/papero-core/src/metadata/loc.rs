@@ -29,6 +29,7 @@ impl LocClient {
     pub fn new(user_agent: String) -> Result<Self> {
         let http = Client::builder()
             .user_agent(user_agent)
+            .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| CoreError::Network(format!("loc client init: {e}")))?;

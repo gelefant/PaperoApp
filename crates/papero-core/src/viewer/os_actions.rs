@@ -214,7 +214,10 @@ pub fn build_template_argv(template: &str, file_path: &Path, page: u32) -> Resul
     if tokens.is_empty() {
         return Err(CoreError::Extract("empty external command template".into()));
     }
-    let file_str = file_path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    let file_str = normalize_windows_shell_path(file_path);
+    #[cfg(not(target_os = "windows"))]
+    let file_str = file_path.to_string_lossy().into_owned();
     let page_str = page.to_string();
 
     Ok(tokens
@@ -335,32 +338,27 @@ pub fn reveal_in_folder(file_path: &Path, linux_mode: LinuxRevealMode) -> Result
         let parent = file_path.parent().unwrap_or(Path::new("/"));
         if linux_mode == LinuxRevealMode::DbusWithFallback {
             if let Ok(abs) = std::fs::canonicalize(file_path) {
-                let encoded = percent_encoding::utf8_percent_encode(
-                    &abs.to_string_lossy(),
-                    percent_encoding::CONTROLS,
-                )
-                .to_string()
-                .replace(' ', "%20");
-                let uri = format!("file://{encoded}");
-                let arg = format!("[\"{uri}\"]");
-                let status = Command::new("gdbus")
-                    .args([
-                        "call",
-                        "--session",
-                        "--timeout",
-                        "2",
-                        "--dest",
-                        "org.freedesktop.FileManager1",
-                        "--object-path",
-                        "/org/freedesktop/FileManager1",
-                        "--method",
-                        "org.freedesktop.FileManager1.ShowItems",
-                        &arg,
-                        "",
-                    ])
-                    .status();
-                if matches!(status, Ok(s) if s.success()) {
-                    return Ok(());
+                if let Ok(file_url) = url::Url::from_file_path(&abs) {
+                    let arg = format!("[\"{}\"]", file_url.as_str());
+                    let status = Command::new("gdbus")
+                        .args([
+                            "call",
+                            "--session",
+                            "--timeout",
+                            "2",
+                            "--dest",
+                            "org.freedesktop.FileManager1",
+                            "--object-path",
+                            "/org/freedesktop/FileManager1",
+                            "--method",
+                            "org.freedesktop.FileManager1.ShowItems",
+                            &arg,
+                            "",
+                        ])
+                        .status();
+                    if matches!(status, Ok(s) if s.success()) {
+                        return Ok(());
+                    }
                 }
             }
         }

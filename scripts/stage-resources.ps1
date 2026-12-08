@@ -211,10 +211,20 @@ foreach ($exe in @("ddjvu.exe", "djvused.exe", "djvutxt.exe")) {
     Copy-Item $src (Join-Path $ResourcesDir $exe)
 }
 
-# Inspect PE import tables via Python (or ldd fallback) to copy only required DLLs from $FoundDjvuDir
+# Inspect PE import tables via Python (or pattern fallback) to copy only required DLLs from $FoundDjvuDir.
+# Probe execution explicitly because Windows 10/11 includes a `WindowsApps\python.exe` Store stub that exits 9009.
 $PyCmd = Get-Command python -ErrorAction SilentlyContinue
 if (-not $PyCmd) { $PyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+$PyUsable = $false
 if ($PyCmd) {
+    try {
+        & $PyCmd.Source --version *> $null
+        if ($LASTEXITCODE -eq 0) { $PyUsable = $true }
+    } catch {
+        $PyUsable = $false
+    }
+}
+if ($PyUsable) {
     $PyScript = @'
 import os, shutil, struct, sys
 

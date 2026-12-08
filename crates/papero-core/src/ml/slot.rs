@@ -59,7 +59,13 @@ impl<T> LazyModelSlot<T> {
         }
         let entry = guard.as_mut().expect("just loaded");
         entry.last_used = Instant::now();
-        f(&mut entry.value)
+        let res = f(&mut entry.value);
+        if res.is_err() {
+            // Evict broken/crashed model instances (e.g. broken pipe on `--ml-worker`)
+            // so the next request cleanly spawns a fresh instance instead of staying wedged.
+            *guard = None;
+        }
+        res
     }
 
     /// Unloads the held model unconditionally, freeing session weights.
@@ -169,12 +175,56 @@ pub fn current_process_rss_bytes() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 pub fn current_process_rss_bytes() -> Option<u64> {
+    extern "C" {
+        fn getpagesize() -> i32;
+    }
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    Some(pages * 4096)
+    let page_size = unsafe { getpagesize() };
+    let page_bytes = if page_size > 0 { page_size as u64 } else { 4096 };
+    Some(pages.saturating_mul(page_bytes))
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+#[cfg(target_os = "windows")]
+pub fn current_process_rss_bytes() -> Option<u64> {
+    #[repr(C)]
+    #[allow(non_snake_case, dead_code)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        PageFaultCount: u32,
+        PeakWorkingSetSize: usize,
+        WorkingSetSize: usize,
+        QuotaPeakPagedPoolUsage: usize,
+        QuotaPagedPoolUsage: usize,
+        QuotaPeakNonPagedPoolUsage: usize,
+        QuotaNonPagedPoolUsage: usize,
+        PagefileUsage: usize,
+        PeakPagefileUsage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut pmc: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+    pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    if ok != 0 && pmc.WorkingSetSize > 0 {
+        Some(pmc.WorkingSetSize as u64)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(
+    not(target_os = "macos"),
+    not(target_os = "linux"),
+    not(target_os = "windows")
+))]
 pub fn current_process_rss_bytes() -> Option<u64> {
     None
 }
@@ -201,10 +251,21 @@ mod tests {
 
     #[test]
     fn reports_nonzero_process_rss_on_supported_os() {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             let rss = current_process_rss_bytes().unwrap();
             assert!(rss > 1024 * 1024, "unexpected small RSS: {rss}");
         }
+    }
+
+    #[test]
+    fn lazy_slot_evicts_broken_instance_on_error() {
+        let slot: LazyModelSlot<u32> = LazyModelSlot::new();
+        let err = slot.with_model(
+            || Ok(7u32),
+            |_| Err::<(), _>(CoreError::Config("simulated worker crash".into())),
+        );
+        assert!(err.is_err());
+        assert!(!slot.is_loaded());
     }
 }

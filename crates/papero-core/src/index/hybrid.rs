@@ -266,8 +266,20 @@ where
         .as_ref()
         .is_some_and(|c| c.vector_index.is_some_and(|v| !v.is_empty()) && c.embedder_slot.is_some());
 
-    // Only build the compact passage bitset when the vector branch will actually run with a filter!
-    let allowed_pids = if vector_can_run && (eff_roots.is_some() || allowed_doc_ids.is_some()) {
+    let has_disabled_roots: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_roots WHERE is_enabled = 0)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+
+    // Only build the compact passage bitset when the vector branch will actually run with a filter
+    // or when one or more source folders are currently disabled!
+    let allowed_pids = if vector_can_run
+        && (eff_roots.is_some() || allowed_doc_ids.is_some() || has_disabled_roots)
+    {
         Some(fetch_allowed_passage_ids_for_docs(
             conn,
             eff_roots,
@@ -838,7 +850,11 @@ fn fetch_allowed_passage_ids_for_docs(
                 .join(",");
             let sql = format!(
                 "SELECT p.id, p.document_id FROM passages p
-                 WHERE p.file_id IN (SELECT f.id FROM files f WHERE f.root_id IN ({placeholders}))"
+                 WHERE p.file_id IN (
+                     SELECT f.id FROM files f
+                     JOIN source_roots sr ON sr.id = f.root_id
+                     WHERE sr.is_enabled = 1 AND f.root_id IN ({placeholders})
+                 )"
             );
             let mut stmt = conn.prepare(&sql)?;
             let refs: Vec<&dyn rusqlite::ToSql> =
@@ -861,7 +877,11 @@ fn fetch_allowed_passage_ids_for_docs(
                 .join(",");
             let sql = format!(
                 "SELECT p.id FROM passages p
-                 WHERE p.file_id IN (SELECT f.id FROM files f WHERE f.root_id IN ({placeholders}))"
+                 WHERE p.file_id IN (
+                     SELECT f.id FROM files f
+                     JOIN source_roots sr ON sr.id = f.root_id
+                     WHERE sr.is_enabled = 1 AND f.root_id IN ({placeholders})
+                 )"
             );
             let mut stmt = conn.prepare(&sql)?;
             let refs: Vec<&dyn rusqlite::ToSql> =
@@ -880,7 +900,12 @@ fn fetch_allowed_passage_ids_for_docs(
                     .map(|(i, _)| format!("?{}", i + 1))
                     .collect::<Vec<_>>()
                     .join(",");
-                let sql = format!("SELECT p.id FROM passages p WHERE p.document_id IN ({placeholders})");
+                let sql = format!(
+                    "SELECT p.id FROM passages p
+                     JOIN files f ON f.id = p.file_id
+                     JOIN source_roots sr ON sr.id = f.root_id
+                     WHERE sr.is_enabled = 1 AND p.document_id IN ({placeholders})"
+                );
                 let mut stmt = conn.prepare(&sql)?;
                 let refs: Vec<&dyn rusqlite::ToSql> =
                     chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
@@ -890,7 +915,18 @@ fn fetch_allowed_passage_ids_for_docs(
                 }
             }
         }
-        (None, None) => {}
+        (None, None) => {
+            let mut stmt = conn.prepare(
+                "SELECT p.id FROM passages p
+                 JOIN files f ON f.id = p.file_id
+                 JOIN source_roots sr ON sr.id = f.root_id
+                 WHERE sr.is_enabled = 1",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            for r in rows {
+                set.insert(r? as u64);
+            }
+        }
     }
     Ok(set)
 }
@@ -918,7 +954,8 @@ fn hydrate_passages_by_ids(
              FROM passages p
              JOIN documents d ON d.id = p.document_id
              JOIN files f ON f.id = p.file_id
-             WHERE p.id IN ({placeholders})"
+             JOIN source_roots sr ON sr.id = f.root_id
+             WHERE p.id IN ({placeholders}) AND sr.is_enabled = 1"
         );
         let mut stmt = conn.prepare(&sql)?;
         let ids: Vec<i64> = chunk.iter().map(|&id| id as i64).collect();

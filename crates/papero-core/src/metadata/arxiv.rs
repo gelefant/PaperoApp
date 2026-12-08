@@ -76,7 +76,9 @@ impl ArxivClient {
                 .text()
                 .await
                 .map_err(|e| CoreError::Network(format!("arxiv read body: {e}")))?;
-            store_http_cache(db, "arxiv", &cache_key, status, &text)?;
+            if status < 400 || status == 404 {
+                store_http_cache(db, "arxiv", &cache_key, status, &text)?;
+            }
             if status >= 400 {
                 return Ok(Vec::new());
             }
@@ -207,6 +209,33 @@ pub fn parse_arxiv_atom(xml: &str, ids: &ExtractedIdentifiers) -> Vec<CandidateM
                         "arxiv:doi" | "doi" => cur_doi.push_str(&txt),
                         "arxiv:journal_ref" => cur_journal_ref.push_str(&txt),
                         _ => {}
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(g)) if in_entry => {
+                let resolved = g.resolve_char_ref().ok().flatten().map(|c| c.to_string()).or_else(|| {
+                    match g.as_ref() {
+                        "amp" => Some("&".to_string()),
+                        "lt" => Some("<".to_string()),
+                        "gt" => Some(">".to_string()),
+                        "quot" => Some("\"".to_string()),
+                        "apos" => Some("'".to_string()),
+                        _ => None,
+                    }
+                });
+                if let Some(txt) = resolved {
+                    if in_author && cur_tag == "name" {
+                        cur_author_name.push_str(&txt);
+                    } else {
+                        match cur_tag.as_str() {
+                            "title" => cur_title.push_str(&txt),
+                            "summary" => cur_summary.push_str(&txt),
+                            "id" => cur_id.push_str(&txt),
+                            "published" => cur_published.push_str(&txt),
+                            "arxiv:doi" | "doi" => cur_doi.push_str(&txt),
+                            "arxiv:journal_ref" => cur_journal_ref.push_str(&txt),
+                            _ => {}
+                        }
                     }
                 }
             }

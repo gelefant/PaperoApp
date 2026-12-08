@@ -80,8 +80,8 @@
   let collapsed = $state<Record<number, boolean>>({});
   let showAdvFilters = $state(false);
   let authorDraft = $state('');
-  let yearFromDraft = $state('');
-  let yearToDraft = $state('');
+  let yearFromDraft = $state<string | number | null>('');
+  let yearToDraft = $state<string | number | null>('');
 
   $effect(() => {
     authorDraft = authorFilter ?? '';
@@ -91,10 +91,14 @@
 
   function applyAdvFilters(e: Event) {
     e.preventDefault();
+    const fromStr = String(yearFromDraft ?? '').trim();
+    const toStr = String(yearToDraft ?? '').trim();
+    const parsedFrom = fromStr ? Number(fromStr) : NaN;
+    const parsedTo = toStr ? Number(toStr) : NaN;
     onChangeContentMetaFilters?.({
-      author: authorDraft.trim() || null,
-      year_from: yearFromDraft.trim() ? Number(yearFromDraft) : null,
-      year_to: yearToDraft.trim() ? Number(yearToDraft) : null,
+      author: String(authorDraft ?? '').trim() || null,
+      year_from: Number.isFinite(parsedFrom) ? parsedFrom : null,
+      year_to: Number.isFinite(parsedTo) ? parsedTo : null,
     });
   }
 
@@ -396,7 +400,15 @@
               onContextMenu(e, doc, doc.passages[0]?.page_ord);
             }}
           >
-            <button type="button" class="toggle-btn" onclick={() => toggle(doc.document_id)}>
+            <button
+              type="button"
+              class="toggle-btn"
+              ondblclick={(e) => e.stopPropagation()}
+              onclick={(e) => {
+                e.stopPropagation();
+                toggle(doc.document_id);
+              }}
+            >
               {collapsed[doc.document_id] ? '▸' : '▾'}
             </button>
             <span class="fmt-badge">{doc.format.toUpperCase()}</span>
@@ -550,6 +562,7 @@
   }
   .doc-title {
     flex: 1;
+    min-width: 0;
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -558,6 +571,7 @@
   .score {
     font-size: 11px;
     color: var(--text-muted);
+    flex-shrink: 0;
   }
   .passages {
     display: flex;
@@ -589,10 +603,12 @@
     font-size: 12px;
     line-height: 1.4;
     color: var(--text);
+    overflow-wrap: anywhere;
   }
   .empty {
     padding: 20px;
     color: var(--text-muted);
+    overflow-wrap: anywhere;
   }
   .mode-badge {
     margin-left: 8px;
@@ -631,6 +647,7 @@
     color: var(--accent);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10px;
+    overflow-wrap: anywhere;
   }
   .llm-est {
     color: var(--text-muted);
@@ -664,6 +681,7 @@
     border-bottom: 1px solid rgba(220, 38, 38, 0.35);
     color: var(--danger);
     font-size: 12px;
+    overflow-wrap: anywhere;
   }
   .llm-answer {
     padding: 10px 12px;
@@ -768,6 +786,7 @@
     background: var(--accent-soft);
     color: var(--accent);
     font-weight: 600;
+    overflow-wrap: anywhere;
   }
   .af-clear {
     border: none;

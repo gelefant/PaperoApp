@@ -160,6 +160,34 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         migrate_v11_ink_annotations_and_note_embeddings(conn)?;
     }
 
+    if current_version < 12 {
+        migrate_v12_annotation_text_style(conn)?;
+    }
+
+    Ok(())
+}
+
+/// Adds optional JSON typography settings (`style_json`: `font_family`, `font_size_pt`)
+/// to `file_annotations` for resizable visual on-page keyboard text boxes (schema v12).
+fn migrate_v12_annotation_text_style(conn: &Connection) -> Result<()> {
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut st = conn.prepare("PRAGMA table_info(file_annotations)")?;
+        let iter = st.query_map([], |r| r.get::<_, String>(1))?;
+        iter.filter_map(std::result::Result::ok).collect()
+    };
+
+    let tx = conn.unchecked_transaction()?;
+    if !existing_cols.contains("style_json") {
+        tx.execute_batch(
+            "ALTER TABLE file_annotations ADD COLUMN style_json TEXT NOT NULL DEFAULT '{}';",
+        )?;
+    }
+    let now = chrono::Utc::now().timestamp();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?1, ?2)",
+        rusqlite::params![12i64, now],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 

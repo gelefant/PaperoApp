@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tr, type Lang } from '../i18n';
+  import type { TextNoteFontFamily } from '../types';
 
   export interface InkColorChoice {
     id: string;
@@ -8,11 +9,15 @@
     labelEn: string;
   }
 
+  const TEXT_FONT_SIZES = [9, 10, 11, 12, 14, 16, 18, 22, 28, 36] as const;
+
   interface Props {
     lang?: Lang;
     inkTool: 'pen' | 'highlighter' | 'eraser' | 'text';
     inkColor: string;
     inkSize: 'thin' | 'medium' | 'thick';
+    textFontFamily?: TextNoteFontFamily;
+    textFontSizePt?: number;
     inkTouchScrolls: boolean;
     colors: readonly InkColorChoice[];
     canUndo: boolean;
@@ -20,6 +25,8 @@
     onSelectTool: (tool: 'pen' | 'highlighter' | 'eraser' | 'text') => void;
     onSelectColor: (color: string) => void;
     onSelectSize: (size: 'thin' | 'medium' | 'thick') => void;
+    onSelectFontFamily?: (family: TextNoteFontFamily) => void;
+    onChangeFontSizePt?: (sizePt: number) => void;
     onToggleTouchScroll: (checked: boolean) => void;
     onUndo: () => void;
     onRedo: () => void;
@@ -31,6 +38,8 @@
     inkTool,
     inkColor,
     inkSize,
+    textFontFamily = 'sans',
+    textFontSizePt = 12,
     inkTouchScrolls,
     colors,
     canUndo,
@@ -38,6 +47,8 @@
     onSelectTool,
     onSelectColor,
     onSelectSize,
+    onSelectFontFamily,
+    onChangeFontSizePt,
     onToggleTouchScroll,
     onUndo,
     onRedo,
@@ -120,7 +131,71 @@
     </label>
   {:else}
     <span class="ink-sep"></span>
-    <span class="ink-text-hint">{tr(lang, 'inkTextNoteHint')}</span>
+    <div class="ink-seg">
+      <button
+        type="button"
+        class:active={textFontFamily === 'sans'}
+        onclick={() => onSelectFontFamily?.('sans')}
+      >
+        {tr(lang, 'fontSans')}
+      </button>
+      <button
+        type="button"
+        class:active={textFontFamily === 'serif'}
+        style="font-family: Georgia, 'Times New Roman', serif;"
+        onclick={() => onSelectFontFamily?.('serif')}
+      >
+        {tr(lang, 'fontSerif')}
+      </button>
+      <button
+        type="button"
+        class:active={textFontFamily === 'mono'}
+        style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace;"
+        onclick={() => onSelectFontFamily?.('mono')}
+      >
+        {tr(lang, 'fontMono')}
+      </button>
+      <button
+        type="button"
+        class:active={textFontFamily === 'hand'}
+        style="font-style: italic;"
+        onclick={() => onSelectFontFamily?.('hand')}
+      >
+        {tr(lang, 'fontHand')}
+      </button>
+    </div>
+
+    <span class="ink-sep"></span>
+    <div class="ink-seg ink-fontsize-group">
+      <button
+        type="button"
+        title={lang === 'en' ? 'Smaller text' : 'Riduci testo'}
+        onclick={() => onChangeFontSizePt?.(Math.max(8, Math.round(textFontSizePt - 1)))}
+      >
+        A−
+      </button>
+      <select
+        class="ink-fontsize-select"
+        aria-label={lang === 'en' ? 'Font size' : 'Dimensione testo'}
+        value={textFontSizePt}
+        onchange={(e) =>
+          onChangeFontSizePt?.(Number((e.currentTarget as HTMLSelectElement).value) || 12)}
+      >
+        {#if !(TEXT_FONT_SIZES as readonly number[]).includes(textFontSizePt)}
+          <option value={textFontSizePt}>{textFontSizePt} pt</option>
+        {/if}
+        {#each TEXT_FONT_SIZES as sz}
+          <option value={sz}>{sz} pt</option>
+        {/each}
+      </select>
+      <button
+        type="button"
+        title={lang === 'en' ? 'Larger text' : 'Ingrandisci testo'}
+        onclick={() => onChangeFontSizePt?.(Math.min(36, Math.round(textFontSizePt + 1)))}
+      >
+        A+
+      </button>
+    </div>
   {/if}
 
   <span class="ink-sep"></span>
@@ -226,8 +301,17 @@
     cursor: pointer;
     user-select: none;
   }
-  .ink-text-hint {
+  .ink-fontsize-group {
+    align-items: center;
+  }
+  .ink-fontsize-select {
+    height: 22px;
+    padding: 0 4px;
     font-size: 11px;
-    color: var(--text-muted);
+    font-weight: 600;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--bg);
+    color: var(--text);
   }
 </style>

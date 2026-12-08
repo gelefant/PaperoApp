@@ -46,7 +46,8 @@ impl OpenLibraryClient {
         };
         let http = Client::builder()
             .user_agent(ua)
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(18))
             .build()
             .map_err(|e| CoreError::Network(format!("openlibrary client init: {e}")))?;
         Ok(Self {

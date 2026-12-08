@@ -3,10 +3,12 @@ use futures_util::StreamExt;
 use reqwest::header::RANGE;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -268,10 +270,35 @@ pub fn model_dir_for(models_dir: &Path, profile: ModelProfile, role: ModelRole) 
     models_dir.join(profile.as_str()).join(role.as_str())
 }
 
+#[derive(Debug, Clone)]
+struct VerifiedArtifactCacheEntry {
+    len: u64,
+    mtime: Option<SystemTime>,
+    sha256_lower: String,
+}
+
+fn verified_artifact_cache() -> &'static Mutex<HashMap<PathBuf, VerifiedArtifactCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, VerifiedArtifactCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_verified_artifact(path: &Path, len: u64, mtime: Option<SystemTime>, sha256_hex: &str) {
+    if let Ok(mut guard) = verified_artifact_cache().lock() {
+        guard.insert(
+            path.to_path_buf(),
+            VerifiedArtifactCacheEntry {
+                len,
+                mtime,
+                sha256_lower: sha256_hex.to_ascii_lowercase(),
+            },
+        );
+    }
+}
+
 pub fn sha256_file_hex(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -290,9 +317,25 @@ pub fn is_artifact_valid(models_dir: &Path, spec: &ModelSpec, art: &ModelArtifac
     if meta.len() != art.expected_bytes {
         return false;
     }
-    sha256_file_hex(&path)
+    let mtime = meta.modified().ok();
+    if let Ok(guard) = verified_artifact_cache().lock() {
+        if let Some(entry) = guard.get(&path) {
+            if entry.len == meta.len()
+                && entry.mtime.is_some()
+                && entry.mtime == mtime
+                && entry.sha256_lower.eq_ignore_ascii_case(&art.sha256_hex)
+            {
+                return true;
+            }
+        }
+    }
+    let valid = sha256_file_hex(&path)
         .map(|d| d.eq_ignore_ascii_case(&art.sha256_hex))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if valid {
+        record_verified_artifact(&path, meta.len(), mtime, &art.sha256_hex);
+    }
+    valid
 }
 
 pub fn profile_is_ready(models_dir: &Path, profile: ModelProfile) -> bool {
@@ -366,6 +409,9 @@ pub fn verify_and_swap_part(part_path: &Path, target_path: &Path, expected_sha25
         fs::create_dir_all(parent)?;
     }
     fs::rename(part_path, target_path)?;
+    if let Ok(meta) = fs::metadata(target_path) {
+        record_verified_artifact(target_path, meta.len(), meta.modified().ok(), &actual_sha);
+    }
     Ok(())
 }
 

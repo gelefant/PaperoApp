@@ -136,6 +136,13 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let metaDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingFilterPatch: Partial<MetadataSearchFilter> = {};
+
+  $effect(() => {
+    if (!scanning) {
+      paused = false;
+    }
+  });
 
   const effectiveWorkCat = $derived<WorkCategory>(
     metaFilter.work_category === 'paper' || metaFilter.work_category === 'book'
@@ -162,10 +169,13 @@
   }
 
   function scheduleMetaFilterChange(patch: Partial<MetadataSearchFilter>) {
+    pendingFilterPatch = { ...pendingFilterPatch, ...patch };
     if (filterDebounceTimer) clearTimeout(filterDebounceTimer);
     filterDebounceTimer = setTimeout(() => {
       filterDebounceTimer = null;
-      onMetaFilterChange({ ...metaFilter, ...patch });
+      const merged = pendingFilterPatch;
+      pendingFilterPatch = {};
+      onMetaFilterChange({ ...metaFilter, ...merged });
     }, 160);
   }
 
@@ -806,6 +816,7 @@
           }}
         >
           <option value="updated">{tr(lang, 'sortUpdated')}</option>
+          <option value="last_opened">{lang === 'en' ? 'Last opened' : 'Ultima lettura'}</option>
           <option value="title">{tr(lang, 'sortTitle')}</option>
           <option value="author">{tr(lang, 'sortAuthor')}</option>
           <option value="year">{tr(lang, 'sortYear')}</option>
@@ -835,7 +846,7 @@
 {/if}
 
 {#if scanStatusText}
-  <div class="scan-banner">{scanStatusText}</div>
+  <div class="scan-banner" title={scanStatusText}>{scanStatusText}</div>
 {/if}
 
 {#if showSettingsPopover && settings}
@@ -1618,6 +1629,9 @@
     font-size: 12px;
     background: var(--accent-soft);
     border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .settings-popover {
     padding: 10px 12px;

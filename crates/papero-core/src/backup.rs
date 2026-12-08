@@ -278,7 +278,6 @@ pub fn create_backup_bundle_with_bm25(
     bm25: Option<&Bm25Index>,
     dest_file: &Path,
 ) -> Result<BackupReport> {
-    let _ = thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Min);
     if let Some(parent) = dest_file.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -1115,6 +1114,7 @@ mod tests {
                     strokes: Vec::new(),
                     ink_transcript: String::new(),
                     context_text: String::new(),
+                    text_style: None,
                 },
             )
             .unwrap();

@@ -191,11 +191,14 @@
     return { nodes, ticks };
   }
 
+  let graphReqSeq = 0;
   async function loadGraph() {
+    const seq = ++graphReqSeq;
     loading = true;
     errorMsg = null;
     try {
       const res = await api.getCollectionCitationGraph(collectionId, includeNeighbors);
+      if (seq !== graphReqSeq) return;
       graph = res;
       const computed = computeLayout(res);
       layoutNodes = computed.nodes;
@@ -205,9 +208,13 @@
       panX = 0;
       panY = 0;
     } catch (e) {
-      errorMsg = String(e);
+      if (seq === graphReqSeq) {
+        errorMsg = String(e);
+      }
     } finally {
-      loading = false;
+      if (seq === graphReqSeq) {
+        loading = false;
+      }
     }
   }
 
@@ -238,9 +245,9 @@
 
   const matchedSearchIds = $derived.by(() => {
     const q = searchFilter.trim().toLowerCase();
-    if (!q) return null;
+    if (!q || !graph) return null;
     const set = new Set<number>();
-    for (const n of layoutNodes) {
+    for (const n of graph.nodes) {
       const hay = `${n.title} ${n.authors_summary} ${n.year ?? ''}`.toLowerCase();
       if (hay.includes(q)) set.add(n.document_id);
     }
@@ -897,6 +904,8 @@
     gap: 8px;
     font-size: 12.5px;
     line-height: 1.35;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .gm-ext-badge {
     flex-shrink: 0;

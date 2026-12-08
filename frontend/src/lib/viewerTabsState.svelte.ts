@@ -201,6 +201,17 @@ export function createViewerTabsState() {
     }
   }
 
+  function closeFocusedTab(): boolean {
+    if (tabs.length === 0) return false;
+    const targetId =
+      focusedPane === 'split' && splitTabId && tabs.some((t) => t.tabId === splitTabId)
+        ? splitTabId
+        : (activeTabId ?? tabs[tabs.length - 1]?.tabId ?? null);
+    if (!targetId) return false;
+    closeTab(targetId);
+    return true;
+  }
+
   function selectMatchIndex(tabId: string, idx: number) {
     tabs = tabs.map((t) => {
       if (t.tabId !== tabId || !t.matches[idx]) return t;
@@ -252,6 +263,7 @@ export function createViewerTabsState() {
     selectTab,
     setSplitTab,
     closeTab,
+    closeFocusedTab,
     selectMatchIndex,
     pruneRemovedFiles,
   };

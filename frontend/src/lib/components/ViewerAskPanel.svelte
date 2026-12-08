@@ -45,39 +45,59 @@
   let lastPreview = $state<LlmPromptPreview | null>(null);
 
   $effect(() => {
-    scope = initialScope;
+    scope = initialScope === 'selection' && !selectionText.trim() ? 'page' : initialScope;
   });
 
   async function runStream(activeQuestion: string) {
+    const effectiveScope = scope === 'selection' && !selectionText.trim() ? 'page' : scope;
     streaming = true;
     streamText = '';
     answer = null;
     errorMsg = '';
+    let pendingDelta = '';
+    let deltaRaf: number | null = null;
+    const flushDelta = () => {
+      deltaRaf = null;
+      if (pendingDelta) {
+        streamText += pendingDelta;
+        pendingDelta = '';
+      }
+    };
     try {
       const res = await api.askDocumentLlmStream(
         {
           documentId,
           fileId,
-          scope,
+          scope: effectiveScope,
           pageOrd: currentPage,
-          selectionText: scope === 'selection' ? selectionText : null,
+          selectionText: effectiveScope === 'selection' ? selectionText : null,
           question: activeQuestion,
         },
         (ev) => {
           if (ev.event === 'delta') {
-            streamText += ev.text;
+            pendingDelta += ev.text;
+            if (deltaRaf === null) {
+              deltaRaf = requestAnimationFrame(flushDelta);
+            }
           } else if (ev.event === 'done') {
+            if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+            flushDelta();
             answer = ev.result;
           } else if (ev.event === 'error') {
+            if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+            flushDelta();
             errorMsg = ev.message;
           }
         }
       );
+      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+      flushDelta();
       answer = res;
       if (!streamText) streamText = res.answer_markdown;
     } catch (e) {
       errorMsg = String(e);
     } finally {
+      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
       streaming = false;
     }
   }
@@ -89,12 +109,13 @@
     errorMsg = '';
     pendingConsent = null;
     try {
+      const effectiveScope = scope === 'selection' && !selectionText.trim() ? 'page' : scope;
       const preview = await api.previewDocLlmPrompt({
         documentId,
         fileId,
-        scope,
+        scope: effectiveScope,
         pageOrd: currentPage,
-        selectionText: scope === 'selection' ? selectionText : null,
+        selectionText: effectiveScope === 'selection' ? selectionText : null,
         question: q,
       });
       lastPreview = preview;
@@ -268,6 +289,8 @@
 <style>
   .ask-panel {
     width: 316px;
+    max-width: 46%;
+    min-width: 220px;
     flex-shrink: 0;
     border-left: 1px solid var(--border);
     background: var(--bg-panel);

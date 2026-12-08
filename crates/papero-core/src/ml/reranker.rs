@@ -36,6 +36,26 @@ impl OnnxReranker {
         ort_lib_path: Option<&Path>,
         intra_threads: usize,
     ) -> Result<Self> {
+        Self::load_with_arena(models_dir, profile, ort_lib_path, intra_threads, false)
+    }
+
+    /// Loads the cross-encoder ONNX reranker inside the disposable `--ml-worker` child process.
+    pub(crate) fn load_for_worker(
+        models_dir: &Path,
+        profile: ModelProfile,
+        ort_lib_path: Option<&Path>,
+        intra_threads: usize,
+    ) -> Result<Self> {
+        Self::load_with_arena(models_dir, profile, ort_lib_path, intra_threads, true)
+    }
+
+    fn load_with_arena(
+        models_dir: &Path,
+        profile: ModelProfile,
+        ort_lib_path: Option<&Path>,
+        intra_threads: usize,
+        use_cpu_arena: bool,
+    ) -> Result<Self> {
         let spec = model_specs_for_profile(profile)
             .into_iter()
             .find(|s| s.role == ModelRole::Reranker)
@@ -69,7 +89,8 @@ impl OnnxReranker {
         tokenizer.with_padding(None);
 
         let (env, _) = ensure_ort_environment(ort_lib_path)?;
-        let session = build_cpu_or_coreml_session(&env, &onnx_path, intra_threads.max(1))?;
+        let session =
+            build_cpu_or_coreml_session(&env, &onnx_path, intra_threads.max(1), use_cpu_arena)?;
         let needs_token_type_ids = session
             .inputs()
             .iter()

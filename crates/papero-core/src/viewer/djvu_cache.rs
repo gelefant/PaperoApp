@@ -16,7 +16,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Disk-backed LRU cache for rendered DjVu page images (`ddjvu` -> PNG).
 pub struct DjvuCache {
     cache_dir: PathBuf,
-    max_bytes: u64,
+    max_bytes: AtomicU64,
     approx_bytes: AtomicU64,
     evict_lock: Mutex<()>,
 }
@@ -34,10 +34,18 @@ impl DjvuCache {
             .sum::<u64>();
         Ok(Self {
             cache_dir,
-            max_bytes: max_mb.saturating_mul(1024 * 1024),
+            max_bytes: AtomicU64::new(max_mb.saturating_mul(1024 * 1024)),
             approx_bytes: AtomicU64::new(initial_bytes),
             evict_lock: Mutex::new(()),
         })
+    }
+
+    pub fn set_max_mb(&self, max_mb: u64) {
+        let next_max = max_mb.saturating_mul(1024 * 1024);
+        self.max_bytes.store(next_max, Ordering::Relaxed);
+        if next_max > 0 && self.approx_bytes.load(Ordering::Relaxed) > next_max {
+            self.evict_lru_if_needed();
+        }
     }
 
     pub fn cache_path(&self, blake3_hash: &str, page_ord: u32, dpi: u32) -> PathBuf {
@@ -140,7 +148,8 @@ impl DjvuCache {
                 .approx_bytes
                 .fetch_add(png_bytes.len() as u64, Ordering::Relaxed)
                 .saturating_add(png_bytes.len() as u64);
-            if self.max_bytes > 0 && next_approx > self.max_bytes {
+            let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+            if max_bytes > 0 && next_approx > max_bytes {
                 self.evict_lru_if_needed();
             }
         }
@@ -149,7 +158,8 @@ impl DjvuCache {
     }
 
     fn evict_lru_if_needed(&self) {
-        if self.max_bytes == 0 {
+        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+        if max_bytes == 0 {
             return;
         }
         let _guard = self.evict_lock.lock().expect("djvu_cache mutex poisoned");
@@ -180,16 +190,16 @@ impl DjvuCache {
             }
         }
 
-        if total <= self.max_bytes {
+        if total <= max_bytes {
             self.approx_bytes.store(total, Ordering::Relaxed);
             return;
         }
 
         // Oldest modified first; trim down to 90% of max_bytes so eviction doesn't re-run on every single page
-        let target_bytes = (self.max_bytes * 9) / 10;
+        let target_bytes = (max_bytes * 9) / 10;
         entries.sort_by_key(|(_, _, mtime)| *mtime);
         for (path, len, _) in entries {
-            if total <= target_bytes && total <= self.max_bytes {
+            if total <= target_bytes && total <= max_bytes {
                 break;
             }
             if fs::remove_file(&path).is_ok() {
@@ -295,7 +305,7 @@ mod tests {
         // Set max_mb = 0? No, test eviction helper directly with tiny limit
         let cache = DjvuCache {
             cache_dir: tmp.path().to_path_buf(),
-            max_bytes: 20,
+            max_bytes: AtomicU64::new(20),
             approx_bytes: AtomicU64::new(30),
             evict_lock: Mutex::new(()),
         };

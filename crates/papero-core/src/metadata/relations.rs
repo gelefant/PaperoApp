@@ -257,10 +257,19 @@ fn load_library_id_lookup(conn: &Connection) -> Result<LibraryIdLookup> {
     Ok(lut)
 }
 
-///Read-only discovery of local outgoing citations for `document_id` (suitable for `db.reader()`).
+/// Read-only discovery of local outgoing citations for `document_id` (suitable for `db.reader()`).
 fn discover_local_citations_for_doc(
     conn: &Connection,
     document_id: i64,
+) -> Result<(Vec<(i64, &'static str)>, usize)> {
+    let lut = load_library_id_lookup(conn)?;
+    discover_local_citations_for_doc_with_lut(conn, document_id, &lut)
+}
+
+fn discover_local_citations_for_doc_with_lut(
+    conn: &Connection,
+    document_id: i64,
+    lut: &LibraryIdLookup,
 ) -> Result<(Vec<(i64, &'static str)>, usize)> {
     let doc_ids_row: Option<(Option<String>, Option<String>, Option<i64>)> = conn
         .query_row(
@@ -277,7 +286,6 @@ fn discover_local_citations_for_doc(
         return Ok((Vec::new(), 0));
     };
 
-    let lut = load_library_id_lookup(conn)?;
     if lut.by_doi.is_empty() && lut.by_arxiv.is_empty() && lut.by_mr.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -628,7 +636,9 @@ pub fn detect_preprint_published_notice(
     }
 
     // 2. Check cached arXiv Atom XML (`<arxiv:doi>`)
-    if let Some(xml) = load_cached_body(conn, "arxiv", &format!("id:{arxiv_base}"))? {
+    let cached_arxiv_xml = load_cached_body(conn, "arxiv", &format!("arxiv:{arxiv_base}"))?
+        .or(load_cached_body(conn, "arxiv", &format!("id:{arxiv_base}"))?);
+    if let Some(xml) = cached_arxiv_xml {
         if let Some(doi) = extract_xml_tag_value(&xml, "arxiv:doi").and_then(|d| normalize_doi(&d)) {
             if !doi.starts_with("10.48550/arxiv.") {
                 let journal = extract_xml_tag_value(&xml, "arxiv:journal_ref");
@@ -724,15 +734,15 @@ pub fn detect_preprint_published_notice(
     }
 
     // 5. Also check pending metadata candidates for a published DOI / MR!
-    let cand_opt: Option<(String, String)> = conn
-        .query_row(
-            "SELECT source, candidate_json FROM metadata_candidates
-             WHERE document_id = ?1 ORDER BY match_score DESC LIMIT 5",
-            params![document_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((src, cjson)) = cand_opt {
+    let mut cand_stmt = conn.prepare(
+        "SELECT source, candidate_json FROM metadata_candidates
+         WHERE document_id = ?1 ORDER BY match_score DESC LIMIT 5",
+    )?;
+    let cand_rows = cand_stmt.query_map(params![document_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in cand_rows {
+        let (src, cjson) = row?;
         if let Ok(rec) = serde_json::from_str::<crate::metadata::models::BibliographicRecord>(&cjson)
         {
             let doi = rec
@@ -899,14 +909,41 @@ pub fn build_collection_citation_graph(
     }
 
     // Refresh local citation edges for collection members (100% offline, capped at 250 members)
-    for &doc_id in member_ids.iter().take(250) {
-        let _ = refresh_local_citations_on_db(db, doc_id);
+    // Hoist `load_library_id_lookup` once instead of repeating 250 full `documents` scans!
+    let mut batch_new_edges: Vec<(i64, Vec<(i64, &'static str)>)> = Vec::new();
+    {
+        let r = db.reader();
+        if let Ok(lut) = load_library_id_lookup(&r) {
+            if !lut.by_doi.is_empty() || !lut.by_arxiv.is_empty() || !lut.by_mr.is_empty() {
+                for &doc_id in member_ids.iter().take(250) {
+                    if let Ok((edges, _)) =
+                        discover_local_citations_for_doc_with_lut(&r, doc_id, &lut)
+                    {
+                        if !edges.is_empty() {
+                            batch_new_edges.push((doc_id, edges));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !batch_new_edges.is_empty() {
+        let w = db.writer();
+        if let Ok(tx) = w.unchecked_transaction() {
+            for (doc_id, edges) in &batch_new_edges {
+                let _ = persist_discovered_citations(&tx, *doc_id, edges);
+            }
+            let _ = tx.commit();
+        };
     }
 
     let member_set: HashSet<i64> = member_ids.iter().copied().collect();
     let r = db.reader();
 
-    // Fetch all citation edges touching at least one member of the collection
+    // Fetch all citation edges touching at least one member of the collection.
+    // Always query `citing_doc_id IN (...) OR cited_doc_id IN (...)` per chunk and apply
+    // `!include_neighbors` against `member_set` in Rust below so edges crossing 400-ID chunk
+    // boundaries are never missed!
     let mut raw_edges: Vec<(i64, i64, String)> = Vec::new();
     for chunk in member_ids.chunks(400) {
         let ph = (1..=chunk.len())
@@ -923,7 +960,7 @@ pub fn build_collection_citation_graph(
             format!(
                 "SELECT citing_doc_id, cited_doc_id, source
                  FROM document_citations
-                 WHERE citing_doc_id IN ({ph}) AND cited_doc_id IN ({ph})"
+                 WHERE citing_doc_id IN ({ph})"
             )
         };
         let mut stmt = r.prepare(&sql)?;
@@ -1323,12 +1360,9 @@ pub fn resolve_citation_snippet_in_library(
     };
 
     let mut stmt = conn.prepare(
-        "SELECT d.id, d.title, d.year, d.work_type,
-                COALESCE(GROUP_CONCAT(da.family_name, '|'), '')
+        "SELECT d.id, d.title, d.year, d.work_type, d.authors_norm_summary
          FROM documents d
-         LEFT JOIN document_authors da ON da.document_id = d.id AND da.role = 'author'
-         WHERE EXISTS (SELECT 1 FROM files f WHERE f.document_id = d.id)
-         GROUP BY d.id",
+         WHERE EXISTS (SELECT 1 FROM files f WHERE f.document_id = d.id)",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -1343,7 +1377,7 @@ pub fn resolve_citation_snippet_in_library(
     let mut best: Option<(i32, i64, &'static str)> = None;
 
     for row in rows {
-        let (doc_id, doc_title, doc_year, work_type, authors_concat) = row?;
+        let (doc_id, doc_title, doc_year, work_type, authors_summary) = row?;
         if citing_document_id == Some(doc_id) {
             continue;
         }
@@ -1386,11 +1420,22 @@ pub fn resolve_citation_snippet_in_library(
             continue;
         }
 
-        // Check author surname match
-        let author_tokens: Vec<String> = authors_concat
-            .split('|')
-            .filter(|s| !s.trim().is_empty())
-            .flat_map(tokenize_alnum_words)
+        // Check author surname match using precomputed `authors_norm_summary`, falling back to
+        // `document_authors` only for the rare title-matched candidate whose summary is empty.
+        let effective_authors = if !authors_summary.trim().is_empty() {
+            authors_summary
+        } else {
+            let mut ast = conn.prepare_cached(
+                "SELECT family_name FROM document_authors WHERE document_id = ?1 AND role = 'author'",
+            )?;
+            let names: Vec<String> = ast
+                .query_map(params![doc_id], |r| r.get::<_, String>(0))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            names.join(" ")
+        };
+        let author_tokens: Vec<String> = tokenize_alnum_words(&effective_authors)
+            .into_iter()
             .filter(|w| w.len() >= 3)
             .collect();
         let has_authors = !author_tokens.is_empty();

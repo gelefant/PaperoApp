@@ -8,7 +8,7 @@ use papero_core::db::repos::roots::{
 use papero_core::db::repos::scans::ScanSummary;
 use papero_core::dedup::run_duplicate_detection;
 use papero_core::fs::roots::new_root_id;
-use papero_core::fs::scanner::{rescan_sources, ScanControl};
+use papero_core::fs::scanner::{rescan_sources_with_vectors, ScanControl};
 use papero_core::index::worker::{run_extract_bm25_queue, WorkerBatchReport};
 use papero_core::metadata::resolver::run_pending_metadata_jobs_cancellable;
 use serde::Serialize;
@@ -108,6 +108,9 @@ pub async fn rebind_source_root(
     .await
     .map_err(|e| e.to_string())??;
     state.invalidate_viewer_file_cache();
+    if let Ok(mut rel_cache) = state.relations_scan_cache.lock() {
+        rel_cache.clear();
+    }
     AppState::refresh_watcher(&state, None);
     state.schedule_auto_backup();
     Ok(root)
@@ -127,6 +130,9 @@ pub async fn toggle_source_root(
     .await
     .map_err(|e| e.to_string())??;
     state.invalidate_viewer_file_cache();
+    if let Ok(mut rel_cache) = state.relations_scan_cache.lock() {
+        rel_cache.clear();
+    }
     AppState::refresh_watcher(&state, None);
     state.schedule_auto_backup();
     Ok(())
@@ -160,6 +166,9 @@ pub async fn delete_source_root(
     .await
     .map_err(|e| e.to_string())??;
     state.invalidate_viewer_file_cache();
+    if let Ok(mut rel_cache) = state.relations_scan_cache.lock() {
+        rel_cache.clear();
+    }
     AppState::refresh_watcher(&state, None);
     state.schedule_auto_backup();
     Ok(())
@@ -172,6 +181,7 @@ pub async fn trigger_rescan(
     on_event: Channel<ScanProgressEvent>,
 ) -> Result<(), String> {
     let _embed_pause = AppState::pause_embed_for_batch(state.inner());
+    let _scan_guard = state.scan_run_mutex.lock().await;
     let ctrl = Arc::new(ScanControl::new());
     {
         let mut slot = state.scan_control.lock().expect("scan_control poisoned");
@@ -180,6 +190,8 @@ pub async fn trigger_rescan(
 
     let db = Arc::clone(&state.db);
     let bm25 = Arc::clone(&state.bm25);
+    let v_light = Arc::clone(&state.vector_light);
+    let v_quality = Arc::clone(&state.vector_quality);
     let cfg = state.config.read().expect("config poisoned").clone();
 
     let _ = on_event.send(ScanProgressEvent::Started);
@@ -187,8 +199,13 @@ pub async fn trigger_rescan(
     let on_event_err = on_event.clone();
     let res = match tokio::task::spawn_blocking(move || -> Result<(), String> {
         let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
-            let summary =
-                match rescan_sources(&db, Some(&bm25), only_root_id.as_deref(), Some(&ctrl)) {
+            let summary = match rescan_sources_with_vectors(
+                &db,
+                Some(&bm25),
+                &[v_light.as_ref(), v_quality.as_ref()],
+                only_root_id.as_deref(),
+                Some(&ctrl),
+            ) {
                     Ok(s) => s,
                     Err(e) => {
                         let msg = e.to_string();
@@ -241,6 +258,10 @@ pub async fn trigger_rescan(
         *slot = None;
     }
     state.invalidate_viewer_file_cache();
+    if let Ok(mut rel_cache) = state.relations_scan_cache.lock() {
+        rel_cache.clear();
+    }
+    drop(_scan_guard);
 
     let st_bg = Arc::clone(&state);
     let cfg_bg = state.config.read().expect("config poisoned").clone();

@@ -13,6 +13,16 @@ const MAX_INK_STROKES_PER_ANNOTATION: usize = 2_000;
 const MAX_INK_POINTS_PER_ANNOTATION: usize = 150_000;
 const NOTE_RRF_K: f32 = 60.0;
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TextNoteStyle {
+    /// `'sans' | 'serif' | 'mono' | 'hand'`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    /// Canonical page font size in PDF points (`6.0..=48.0`, default `12.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_pt: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileAnnotation {
     pub id: i64,
@@ -33,11 +43,13 @@ pub struct FileAnnotation {
     pub ink_transcript: String,
     #[serde(default)]
     pub context_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_style: Option<TextNoteStyle>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NewFileAnnotation {
     pub page_ord: u32,
     pub kind: String,
@@ -57,6 +69,8 @@ pub struct NewFileAnnotation {
     pub ink_transcript: String,
     #[serde(default)]
     pub context_text: String,
+    #[serde(default)]
+    pub text_style: Option<TextNoteStyle>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -74,6 +88,8 @@ pub struct UpdateFileAnnotation {
     pub ink_transcript: Option<String>,
     #[serde(default)]
     pub context_text: Option<String>,
+    #[serde(default)]
+    pub text_style: Option<TextNoteStyle>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +164,51 @@ fn normalize_stroke_tool(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "highlighter" => "highlighter",
         _ => "pen",
+    }
+}
+
+fn normalize_font_family(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "serif" => "serif",
+        "mono" | "monospace" => "mono",
+        "hand" | "cursive" => "hand",
+        _ => "sans",
+    }
+}
+
+fn sanitize_text_style(raw: Option<&TextNoteStyle>) -> Option<TextNoteStyle> {
+    let s = raw?;
+    let font_family = s
+        .font_family
+        .as_deref()
+        .map(|f| normalize_font_family(f).to_string());
+    let font_size_pt = s
+        .font_size_pt
+        .filter(|v| v.is_finite())
+        .map(|v| (v.clamp(6.0, 48.0) * 2.0).round() * 0.5);
+    if font_family.is_none() && font_size_pt.is_none() {
+        None
+    } else {
+        Some(TextNoteStyle {
+            font_family,
+            font_size_pt,
+        })
+    }
+}
+
+fn parse_style_json(raw: &str) -> Option<TextNoteStyle> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return None;
+    }
+    let parsed: TextNoteStyle = serde_json::from_str(trimmed).ok()?;
+    sanitize_text_style(Some(&parsed))
+}
+
+fn encode_style_json(style: Option<&TextNoteStyle>) -> Result<String> {
+    match sanitize_text_style(style) {
+        Some(clean) => Ok(serde_json::to_string(&clean)?),
+        None => Ok("{}".to_string()),
     }
 }
 
@@ -540,6 +601,8 @@ fn row_to_annotation(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileAnnotation> 
     let rects: Vec<NormalizedRect> = serde_json::from_str(&rects_raw).unwrap_or_default();
     let strokes_raw: String = r.get(11)?;
     let strokes: Vec<InkStroke> = serde_json::from_str(&strokes_raw).unwrap_or_default();
+    let style_raw: String = r.get::<_, Option<String>>(14)?.unwrap_or_default();
+    let text_style = parse_style_json(&style_raw);
     Ok(FileAnnotation {
         id: r.get(0)?,
         blake3_hash: r.get(1)?,
@@ -555,6 +618,7 @@ fn row_to_annotation(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileAnnotation> 
         strokes,
         ink_transcript: r.get(12)?,
         context_text: r.get(13)?,
+        text_style,
     })
 }
 
@@ -564,7 +628,7 @@ pub fn list_annotations_for_hash(
 ) -> Result<Vec<FileAnnotation>> {
     let mut stmt = conn.prepare(
         "SELECT id, blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown,
-                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text
+                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text, style_json
          FROM file_annotations
          WHERE blake3_hash = ?1
          ORDER BY page_ord ASC, created_at ASC, id ASC",
@@ -585,13 +649,13 @@ pub fn list_all_ink_annotations(
 ) -> Result<Vec<FileAnnotation>> {
     let sql = if only_empty_transcript {
         "SELECT id, blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown,
-                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text
+                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text, style_json
          FROM file_annotations
          WHERE kind = 'ink' AND TRIM(ink_transcript) = ''
          ORDER BY updated_at DESC, id DESC"
     } else {
         "SELECT id, blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown,
-                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text
+                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text, style_json
          FROM file_annotations
          WHERE kind = 'ink'
          ORDER BY updated_at DESC, id DESC"
@@ -656,6 +720,7 @@ pub fn create_annotation_for_hash(
     let note = input.note_markdown.trim().to_string();
     let ink_transcript = input.ink_transcript.trim().to_string();
     let context_text = input.context_text.trim().to_string();
+    let style_json = encode_style_json(input.text_style.as_ref())?;
     let image_data_url = sanitize_image_data_url(input.image_data_url.as_deref())?;
     let search_norm = build_search_norm(kind, &quoted, &note, &ink_transcript, &context_text);
 
@@ -663,9 +728,9 @@ pub fn create_annotation_for_hash(
         "INSERT INTO file_annotations (
             blake3_hash, page_ord, kind, color, rects_json,
             quoted_text, note_markdown, image_data_url, strokes_json,
-            ink_transcript, context_text, embed_light_blob, embed_quality_blob,
+            ink_transcript, context_text, style_json, embed_light_blob, embed_quality_blob,
             search_norm, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?13, ?13)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?14)",
         params![
             blake3_hash,
             page_ord as i64,
@@ -678,6 +743,7 @@ pub fn create_annotation_for_hash(
             strokes_json,
             ink_transcript,
             context_text,
+            style_json,
             search_norm,
             now
         ],
@@ -690,7 +756,7 @@ pub fn create_annotation_for_hash(
 pub fn get_annotation_by_id(conn: &Connection, id: i64) -> Result<Option<FileAnnotation>> {
     conn.query_row(
         "SELECT id, blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown,
-                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text
+                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text, style_json
          FROM file_annotations WHERE id = ?1",
         params![id],
         row_to_annotation,
@@ -759,8 +825,10 @@ pub fn update_annotation(
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| existing.context_text.clone());
 
-    // Refresh spatial context automatically when an ink annotation's geometry changes
-    if existing.kind == "ink"
+    // Refresh spatial context automatically when an ink or visual text-box note's geometry changes
+    let is_spatial_box_or_ink =
+        existing.kind == "ink" || (existing.kind == "note" && quoted.is_empty());
+    if is_spatial_box_or_ink
         && (patch.strokes.is_some() || patch.rects.is_some())
         && patch.context_text.is_none()
     {
@@ -782,6 +850,18 @@ pub fn update_annotation(
         }
     }
 
+    let merged_style = match patch.text_style.as_ref() {
+        Some(incoming) => {
+            let base = existing.text_style.clone().unwrap_or_default();
+            sanitize_text_style(Some(&TextNoteStyle {
+                font_family: incoming.font_family.clone().or(base.font_family),
+                font_size_pt: incoming.font_size_pt.or(base.font_size_pt),
+            }))
+        }
+        None => existing.text_style.clone(),
+    };
+    let style_json = encode_style_json(merged_style.as_ref())?;
+
     let text_changed = quoted != existing.quoted_text
         || note != existing.note_markdown
         || ink_transcript != existing.ink_transcript
@@ -797,9 +877,10 @@ pub fn update_annotation(
             "UPDATE file_annotations
              SET color = ?1, rects_json = ?2, quoted_text = ?3, note_markdown = ?4,
                  image_data_url = ?5, strokes_json = ?6, ink_transcript = ?7, context_text = ?8,
+                 style_json = ?9,
                  embed_light_blob = NULL, embed_quality_blob = NULL,
-                 search_norm = ?9, updated_at = ?10
-             WHERE id = ?11",
+                 search_norm = ?10, updated_at = ?11
+             WHERE id = ?12",
             params![
                 color,
                 rects_json,
@@ -809,6 +890,7 @@ pub fn update_annotation(
                 strokes_json,
                 ink_transcript,
                 context_text,
+                style_json,
                 search_norm,
                 now,
                 id
@@ -819,8 +901,9 @@ pub fn update_annotation(
             "UPDATE file_annotations
              SET color = ?1, rects_json = ?2, quoted_text = ?3, note_markdown = ?4,
                  image_data_url = ?5, strokes_json = ?6, ink_transcript = ?7, context_text = ?8,
-                 search_norm = ?9, updated_at = ?10
-             WHERE id = ?11",
+                 style_json = ?9,
+                 search_norm = ?10, updated_at = ?11
+             WHERE id = ?12",
             params![
                 color,
                 rects_json,
@@ -830,6 +913,7 @@ pub fn update_annotation(
                 strokes_json,
                 ink_transcript,
                 context_text,
+                style_json,
                 search_norm,
                 now,
                 id
@@ -916,6 +1000,7 @@ pub fn toggle_page_bookmark(
             strokes: Vec::new(),
             ink_transcript: String::new(),
             context_text: String::new(),
+            text_style: None,
         },
     )?;
     Ok(Some(created))
@@ -1137,7 +1222,7 @@ fn load_annotation_candidates(
     let sql = format!(
         "SELECT a.id, a.blake3_hash, a.page_ord, a.kind, a.color, a.rects_json,
                 a.quoted_text, a.note_markdown, a.created_at, a.updated_at, a.image_data_url,
-                a.strokes_json, a.ink_transcript, a.context_text, a.search_norm,
+                a.strokes_json, a.ink_transcript, a.context_text, a.style_json, a.search_norm,
                 (SELECT f.document_id FROM files f WHERE f.blake3_hash = a.blake3_hash LIMIT 1),
                 (SELECT f.id FROM files f WHERE f.blake3_hash = a.blake3_hash LIMIT 1),
                 COALESCE((SELECT d.title FROM files f JOIN documents d ON d.id = f.document_id WHERE f.blake3_hash = a.blake3_hash LIMIT 1), ''),
@@ -1157,11 +1242,11 @@ fn load_annotation_candidates(
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let ann = row_to_annotation(r)?;
-        let search_norm: String = r.get(14)?;
-        let document_id: Option<i64> = r.get(15)?;
-        let fid: Option<i64> = r.get(16)?;
-        let doc_title: String = r.get(17)?;
-        let embed_blob: Option<Vec<u8>> = r.get(18)?;
+        let search_norm: String = r.get(15)?;
+        let document_id: Option<i64> = r.get(16)?;
+        let fid: Option<i64> = r.get(17)?;
+        let doc_title: String = r.get(18)?;
+        let embed_blob: Option<Vec<u8>> = r.get(19)?;
 
         let primary_norm = normalize_math_text(&format!(
             "{} {} {}",
@@ -1487,12 +1572,12 @@ pub fn export_annotations_markdown(conn: &Connection, file_id: Option<i64>) -> R
     let mut stmt = conn.prepare(
         "SELECT a.id, a.blake3_hash, a.page_ord, a.kind, a.color, a.rects_json,
                 a.quoted_text, a.note_markdown, a.created_at, a.updated_at, a.image_data_url,
-                a.strokes_json, a.ink_transcript, a.context_text,
+                a.strokes_json, a.ink_transcript, a.context_text, a.style_json,
                 COALESCE((SELECT d.title FROM files f JOIN documents d ON d.id = f.document_id WHERE f.blake3_hash = a.blake3_hash LIMIT 1), a.blake3_hash)
          FROM file_annotations a
          ORDER BY a.blake3_hash ASC, a.page_ord ASC, a.created_at ASC",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(14)?, row_to_annotation(r)?)))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(15)?, row_to_annotation(r)?)))?;
     let mut grouped: BTreeMap<String, Vec<FileAnnotation>> = BTreeMap::new();
     for r in rows {
         let (title, ann) = r?;
@@ -1778,13 +1863,7 @@ mod tests {
                 page_ord: 1,
                 kind: "ink".into(),
                 color: "ink".into(),
-                rects: Vec::new(),
-                quoted_text: String::new(),
-                note_markdown: String::new(),
-                image_data_url: None,
-                strokes: Vec::new(),
-                ink_transcript: String::new(),
-                context_text: String::new(),
+                ..Default::default()
             },
         );
         assert!(err.is_err(), "empty ink annotations must be rejected");
@@ -1829,13 +1908,8 @@ mod tests {
                 page_ord: 5,
                 kind: "ink".into(),
                 color: "ink".into(),
-                rects: Vec::new(),
-                quoted_text: String::new(),
-                note_markdown: String::new(),
-                image_data_url: None,
                 strokes: vec![stroke],
-                ink_transcript: String::new(),
-                context_text: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1872,7 +1946,7 @@ mod tests {
         assert!(md.contains("_Trascrizione:_ controllare compatezza"));
         assert!(md.contains("[Theorem 3.2]"));
 
-        // 4. Pinned typed keyboard note (no selected quoted_text, anchored by pin rect) gets spatial context
+        // 4. Visual on-page typed keyboard note (no selected quoted_text, anchored by resizable box rect + text_style)
         let pinned = create_annotation_for_file(
             &w,
             file_id,
@@ -1881,21 +1955,54 @@ mod tests {
                 kind: "note".into(),
                 color: "blue".into(),
                 rects: vec![NormalizedRect {
-                    x: 0.85,
-                    y: 0.32,
-                    w: 0.028,
-                    h: 0.028,
+                    x: 0.68,
+                    y: 0.30,
+                    w: 0.28,
+                    h: 0.10,
                 }],
-                quoted_text: String::new(),
                 note_markdown: "Recall Hodge decomposition here.".into(),
-                image_data_url: None,
-                strokes: Vec::new(),
-                ink_transcript: String::new(),
-                context_text: String::new(),
+                text_style: Some(TextNoteStyle {
+                    font_family: Some("serif".into()),
+                    font_size_pt: Some(14.0),
+                }),
+                ..Default::default()
             },
         )
         .unwrap();
         assert!(pinned.context_text.contains("[Theorem 3.2]"));
+        assert_eq!(
+            pinned.text_style,
+            Some(TextNoteStyle {
+                font_family: Some("serif".into()),
+                font_size_pt: Some(14.0),
+            })
+        );
+        let resized = update_annotation(
+            &w,
+            pinned.id,
+            &UpdateFileAnnotation {
+                rects: Some(vec![NormalizedRect {
+                    x: 0.60,
+                    y: 0.30,
+                    w: 0.35,
+                    h: 0.14,
+                }]),
+                text_style: Some(TextNoteStyle {
+                    font_family: Some("mono".into()),
+                    font_size_pt: Some(16.0),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resized.rects[0].w, 0.35);
+        assert_eq!(
+            resized.text_style,
+            Some(TextNoteStyle {
+                font_family: Some("mono".into()),
+                font_size_pt: Some(16.0),
+            })
+        );
         let pinned_hits = search_annotations(&w, "Hodge", None).unwrap();
         assert_eq!(pinned_hits.len(), 1);
         assert_eq!(pinned_hits[0].annotation.id, pinned.id);
@@ -1924,8 +2031,7 @@ mod tests {
                     width_norm: 0.022,
                     points: vec![[0.14, 0.325, 0.5], [0.49, 0.325, 0.5]],
                 }],
-                ink_transcript: String::new(),
-                context_text: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1953,10 +2059,7 @@ mod tests {
                 }],
                 quoted_text: "By Poincaré duality and Erdős theorem".into(),
                 note_markdown: "Verify $H^k(M) \\cong H_{n-k}(M)$.".into(),
-                image_data_url: None,
-                strokes: Vec::new(),
-                ink_transcript: String::new(),
-                context_text: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();

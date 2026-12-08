@@ -99,12 +99,18 @@ fn compute_embed_progress(state: &AppState) -> EmbedProgressStatus {
     let profile = ModelProfile::from_str_lossy(&cfg.ml_profile);
     let profile_ready = profile_is_ready(&state.paths.models_dir, profile)
         && resolved_onnxruntime_path(cfg.onnxruntime_lib_path.as_deref()).is_some();
-    let (total_files, embedded_files) =
+    let (total_files, db_embedded_files) =
         count_embed_progress(&state.db, profile).unwrap_or((0, 0));
+    let running = state.embed_worker_running.load(Ordering::SeqCst);
+    let inflight = if running {
+        state.embed_inflight_files.load(Ordering::SeqCst).max(0)
+    } else {
+        0
+    };
+    let embedded_files = (db_embedded_files + inflight).min(total_files);
     let pending_files = (total_files - embedded_files).max(0);
     let user_paused = state.embed_user_paused.load(Ordering::SeqCst);
     let paused = state.is_embed_effectively_paused();
-    let running = state.embed_worker_running.load(Ordering::SeqCst);
     EmbedProgressStatus {
         profile: profile.as_str().to_string(),
         profile_ready,
@@ -173,6 +179,7 @@ pub(crate) fn spawn_background_embedder(state: Arc<AppState>) {
         struct RunningGuard(Arc<AppState>);
         impl Drop for RunningGuard {
             fn drop(&mut self) {
+                self.0.embed_inflight_files.store(0, Ordering::SeqCst);
                 self.0.embed_worker_running.store(false, Ordering::SeqCst);
                 emit_embed_progress(&self.0);
             }
@@ -191,7 +198,10 @@ pub(crate) fn spawn_background_embedder(state: Arc<AppState>) {
             let ctrl = state.reset_embed_control();
             let vindex = state.vector_index_for(profile);
             let st_cb = Arc::clone(&state);
-            let on_progress = move || {
+            let on_progress = move |inflight: usize| {
+                st_cb
+                    .embed_inflight_files
+                    .store(inflight as i64, Ordering::SeqCst);
                 emit_embed_progress(&st_cb);
             };
             let embed_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -276,10 +286,13 @@ pub async fn search_content_hybrid(
         let r = st.db.reader();
 
         if ort_ready && models_ready {
+            // Briefly preempt background embedding so interactive user queries acquire the ONNX
+            // embedder slot immediately without queuing behind bulk indexing batches.
+            let _pause = AppState::pause_embed_for_batch(&st);
             let vindex = st.vector_index_for(profile);
             let models_dir = st.paths.models_dir.clone();
             let ort_lib = cfg.onnxruntime_lib_path.clone();
-            let threads = cfg.max_worker_threads.max(1);
+            let threads = cfg.max_worker_threads.clamp(2, 8);
             let ctx = HybridSearchContext {
                 vector_index: Some(vindex.as_ref()),
                 embedder_slot: Some(st.embedder_slot.as_ref()),

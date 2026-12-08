@@ -55,8 +55,61 @@ fn snip_border_color(name: &str) -> PdfColor {
         "blue" => PdfColor::new(37, 99, 235, 220),
         "pink" => PdfColor::new(219, 39, 119, 220),
         "red" => PdfColor::new(220, 38, 38, 220),
+        "ink" => PdfColor::new(71, 85, 105, 220),
         _ => PdfColor::new(202, 138, 4, 220),
     }
+}
+
+fn wrap_text_for_box(text: &str, max_chars_per_line: usize, max_lines: usize) -> Vec<String> {
+    let cap = max_chars_per_line.max(8);
+    let mut lines: Vec<String> = Vec::new();
+    for para in text.lines() {
+        let trimmed = para.trim_end();
+        if trimmed.is_empty() {
+            if !lines.is_empty() && lines.len() < max_lines {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let mut current = String::new();
+        for word in trimmed.split_whitespace() {
+            let w_chars = word.chars().count();
+            let cur_chars = current.chars().count();
+            if cur_chars == 0 {
+                if w_chars <= cap {
+                    current.push_str(word);
+                } else {
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        chunk.push(ch);
+                        if chunk.chars().count() >= cap {
+                            lines.push(std::mem::take(&mut chunk));
+                            if lines.len() >= max_lines {
+                                return lines;
+                            }
+                        }
+                    }
+                    current = chunk;
+                }
+            } else if cur_chars + 1 + w_chars <= cap {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut current));
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+                current.push_str(word);
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+        }
+    }
+    lines
 }
 
 struct PageCoordMapper {
@@ -172,11 +225,20 @@ fn strokes_anchor_point(strokes: &[InkStroke]) -> Option<(f32, f32)> {
     found.then_some((max_x.clamp(0.02, 0.96), min_y.clamp(0.02, 0.96)))
 }
 
+#[derive(Clone, Copy)]
+struct BuiltinNoteFonts {
+    sans: PdfFontToken,
+    serif: PdfFontToken,
+    mono: PdfFontToken,
+    hand: PdfFontToken,
+}
+
 fn render_annotation_on_page<'a>(
     doc: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
     mapper: &PageCoordMapper,
     ann: &FileAnnotation,
+    note_fonts: Option<&BuiltinNoteFonts>,
     margin_note_slot: &mut usize,
 ) -> bool {
     let mut rendered = false;
@@ -308,6 +370,81 @@ fn render_annotation_on_page<'a>(
                         let _ = page.objects_mut().add_path_object(path);
                     }
                 }
+            } else if let Some(r) = ann.rects.first() {
+                if r.w >= 0.04 && r.h >= 0.025 && !ann.note_markdown.trim().is_empty() {
+                    let pdf_rect = mapper.rect(page, r);
+                    let border = snip_border_color(&ann.color);
+                    let fill = PdfColor::new(255, 255, 255, 218);
+                    if let Ok(box_obj) = PdfPagePathObject::new_rect(
+                        doc,
+                        pdf_rect,
+                        Some(border),
+                        Some(PdfPoints::new(0.85)),
+                        Some(fill),
+                    ) {
+                        if page.objects_mut().add_path_object(box_obj).is_ok() {
+                            rendered = true;
+                        }
+                    }
+
+                    let font_size = ann
+                        .text_style
+                        .as_ref()
+                        .and_then(|s| s.font_size_pt)
+                        .unwrap_or(12.0)
+                        .clamp(6.0, 48.0);
+                    let family = ann
+                        .text_style
+                        .as_ref()
+                        .and_then(|s| s.font_family.as_deref())
+                        .unwrap_or("sans");
+                    let font = note_fonts.map(|nf| match family {
+                        "serif" => nf.serif,
+                        "mono" => nf.mono,
+                        "hand" => nf.hand,
+                        _ => nf.sans,
+                    });
+                    let text_color = pen_stroke_color(&ann.color);
+                    let box_w_pts = (pdf_rect.right().value - pdf_rect.left().value).max(24.0);
+                    let box_h_pts = (pdf_rect.top().value - pdf_rect.bottom().value).max(14.0);
+                    let pad = 4.5_f32;
+                    let line_h = (font_size * 1.28).max(7.5);
+                    let avg_char_w = (font_size * if family == "mono" { 0.60 } else { 0.50 }).max(3.2);
+                    let max_chars = (((box_w_pts - pad * 2.0).max(16.0)) / avg_char_w).floor() as usize;
+                    let max_lines = (((box_h_pts - pad * 2.0).max(line_h)) / line_h).floor().max(1.0) as usize;
+                    let wrapped = wrap_text_for_box(ann.note_markdown.trim(), max_chars, max_lines);
+
+                    if let Some(font_tok) = font {
+                        for (idx, line) in wrapped.iter().enumerate() {
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let baseline_y =
+                                pdf_rect.top().value - pad - font_size * 0.88 - (idx as f32) * line_h;
+                            if baseline_y < pdf_rect.bottom().value + 1.5 {
+                                break;
+                            }
+                            if let Ok(mut txt_obj) = PdfPageTextObject::new(
+                                doc,
+                                line,
+                                font_tok,
+                                PdfPoints::new(font_size),
+                            ) {
+                                let _ = txt_obj.set_fill_color(text_color);
+                                if txt_obj
+                                    .translate(
+                                        PdfPoints::new(pdf_rect.left().value + pad),
+                                        PdfPoints::new(baseline_y),
+                                    )
+                                    .is_ok()
+                                    && page.objects_mut().add_text_object(txt_obj).is_ok()
+                                {
+                                    rendered = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let comment = compose_note_comment(ann);
             let body = if comment.is_empty() {
@@ -318,7 +455,13 @@ fn render_annotation_on_page<'a>(
             let (nx, ny) = ann
                 .rects
                 .first()
-                .map(|r| (r.x.clamp(0.03, 0.96), r.y.clamp(0.03, 0.96)))
+                .map(|r| {
+                    if ann.quoted_text.trim().is_empty() && r.w >= 0.04 {
+                        ((r.x + r.w).clamp(0.03, 0.96), r.y.clamp(0.03, 0.96))
+                    } else {
+                        (r.x.clamp(0.03, 0.96), r.y.clamp(0.03, 0.96))
+                    }
+                })
                 .unwrap_or_else(|| {
                     let slot = *margin_note_slot;
                     *margin_note_slot += 1;
@@ -444,6 +587,17 @@ pub fn export_annotated_pdf_copy(
                 }
             }
 
+            let note_fonts = if anns_owned.iter().any(|a| a.kind == "note") {
+                Some(BuiltinNoteFonts {
+                    sans: doc.fonts_mut().helvetica(),
+                    serif: doc.fonts_mut().times_roman(),
+                    mono: doc.fonts_mut().courier(),
+                    hand: doc.fonts_mut().helvetica_oblique(),
+                })
+            } else {
+                None
+            };
+
             let mut pages_touched = 0usize;
             let mut anns_rendered = 0usize;
 
@@ -464,6 +618,7 @@ pub fn export_annotated_pdf_copy(
                         &mut page,
                         &mapper,
                         ann,
+                        note_fonts.as_ref(),
                         &mut margin_note_slot,
                     ) {
                         anns_rendered += 1;
@@ -529,7 +684,7 @@ pub fn export_annotated_pdf_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::repos::annotations::InkStroke;
+    use crate::db::repos::annotations::{InkStroke, TextNoteStyle};
 
     fn sample_annotations() -> Vec<FileAnnotation> {
         vec![
@@ -551,6 +706,7 @@ mod tests {
                 strokes: vec![],
                 ink_transcript: String::new(),
                 context_text: String::new(),
+                text_style: None,
                 created_at: 0,
                 updated_at: 0,
             },
@@ -573,6 +729,7 @@ mod tests {
                 }],
                 ink_transcript: "check boundary".into(),
                 context_text: String::new(),
+                text_style: None,
                 created_at: 0,
                 updated_at: 0,
             },
@@ -583,10 +740,10 @@ mod tests {
                 kind: "note".into(),
                 color: "green".into(),
                 rects: vec![NormalizedRect {
-                    x: 0.72,
+                    x: 0.62,
                     y: 0.22,
-                    w: 0.028,
-                    h: 0.028,
+                    w: 0.30,
+                    h: 0.12,
                 }],
                 quoted_text: String::new(),
                 note_markdown: "Verify $L^2$ compactness here.".into(),
@@ -594,6 +751,10 @@ mod tests {
                 strokes: vec![],
                 ink_transcript: String::new(),
                 context_text: String::new(),
+                text_style: Some(TextNoteStyle {
+                    font_family: Some("serif".into()),
+                    font_size_pt: Some(13.0),
+                }),
                 created_at: 0,
                 updated_at: 0,
             },

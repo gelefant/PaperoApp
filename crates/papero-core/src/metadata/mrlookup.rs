@@ -227,7 +227,9 @@ impl MrLookupClient {
             .text()
             .await
             .map_err(|e| CoreError::Network(format!("mrlookup read body: {e}")))?;
-        store_http_cache(db, "mrlookup", cache_key, status, &text)?;
+        if status < 400 || status == 404 {
+            store_http_cache(db, "mrlookup", cache_key, status, &text)?;
+        }
         if status >= 400 {
             return Err(CoreError::Network(format!("mrlookup HTTP {status}")));
         }

@@ -32,6 +32,11 @@ enum WorkerResponse {
     Error { message: String },
 }
 
+const FRAME_TAG_JSON: u8 = 1;
+const FRAME_TAG_VECTORS_F32LE: u8 = 2;
+const MAX_WORKER_FRAME_BYTES: usize = 256 * 1024 * 1024;
+const IPC_STREAM_BUF_BYTES: usize = 64 * 1024;
+
 fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
     let bytes = serde_json::to_vec(msg).map_err(io::Error::other)?;
     let len = u32::try_from(bytes.len())
@@ -45,9 +50,118 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> io::Result<T>
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_WORKER_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker request frame exceeds safety cap",
+        ));
+    }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     serde_json::from_slice(&buf).map_err(io::Error::other)
+}
+
+fn write_response_frame<W: Write>(w: &mut W, resp: &WorkerResponse) -> io::Result<()> {
+    if let WorkerResponse::Vectors { vectors } = resp {
+        let num_vecs = u32::try_from(vectors.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many vectors"))?;
+        let dim_usize = vectors.first().map(|v| v.len()).unwrap_or(0);
+        if vectors.iter().all(|v| v.len() == dim_usize) {
+            let dim = u32::try_from(dim_usize)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vector dim overflow"))?;
+            let float_bytes = vectors
+                .len()
+                .checked_mul(dim_usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "vector payload overflow"))?;
+            let payload_len = 1usize
+                .checked_add(8)
+                .and_then(|h| h.checked_add(float_bytes))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame len overflow"))?;
+            let total_len = u32::try_from(payload_len)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "worker frame exceeds 4 GB"))?;
+            w.write_all(&total_len.to_le_bytes())?;
+            w.write_all(&[FRAME_TAG_VECTORS_F32LE])?;
+            w.write_all(&num_vecs.to_le_bytes())?;
+            w.write_all(&dim.to_le_bytes())?;
+            for vec in vectors {
+                for &val in vec {
+                    w.write_all(&val.to_le_bytes())?;
+                }
+            }
+            return w.flush();
+        }
+    }
+
+    let bytes = serde_json::to_vec(resp).map_err(io::Error::other)?;
+    let total_len = u32::try_from(1usize + bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "worker frame exceeds 4 GB"))?;
+    w.write_all(&total_len.to_le_bytes())?;
+    w.write_all(&[FRAME_TAG_JSON])?;
+    w.write_all(&bytes)?;
+    w.flush()
+}
+
+fn read_response_frame<R: Read>(r: &mut R) -> io::Result<WorkerResponse> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let total_len = u32::from_le_bytes(len_buf) as usize;
+    if total_len == 0 || total_len > MAX_WORKER_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid worker response frame length",
+        ));
+    }
+    let mut tag = [0u8; 1];
+    r.read_exact(&mut tag)?;
+    match tag[0] {
+        FRAME_TAG_VECTORS_F32LE => {
+            if total_len < 9 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated binary vector header",
+                ));
+            }
+            let mut hdr = [0u8; 8];
+            r.read_exact(&mut hdr)?;
+            let num_vecs = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let dim = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+            let expected_bytes = num_vecs
+                .checked_mul(dim)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "vector size overflow"))?;
+            if 9usize + expected_bytes != total_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "binary vector payload size mismatch",
+                ));
+            }
+            let mut raw = vec![0u8; expected_bytes];
+            r.read_exact(&mut raw)?;
+            let mut vectors = Vec::with_capacity(num_vecs);
+            if dim == 0 {
+                vectors.resize_with(num_vecs, Vec::new);
+            } else {
+                for vec_bytes in raw.chunks_exact(dim * 4) {
+                    let mut v = Vec::with_capacity(dim);
+                    for &flt in vec_bytes.as_chunks::<4>().0 {
+                        v.push(f32::from_le_bytes(flt));
+                    }
+                    vectors.push(v);
+                }
+            }
+            Ok(WorkerResponse::Vectors { vectors })
+        }
+        FRAME_TAG_JSON => {
+            let mut buf = vec![0u8; total_len - 1];
+            r.read_exact(&mut buf)?;
+            serde_json::from_slice(&buf).map_err(io::Error::other)
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown worker response frame tag: {other}"),
+        )),
+    }
 }
 
 /// Persistent child-process host for a single loaded ONNX model (`Embedder` or `Reranker`).
@@ -103,8 +217,8 @@ impl MlWorkerClient {
             .take()
             .ok_or_else(|| CoreError::Config("ml-worker missing piped stdout".into()))?;
 
-        let mut stdin = BufWriter::new(stdin_pipe);
-        let mut stdout = BufReader::new(stdout_pipe);
+        let mut stdin = BufWriter::with_capacity(IPC_STREAM_BUF_BYTES, stdin_pipe);
+        let mut stdout = BufReader::with_capacity(IPC_STREAM_BUF_BYTES, stdout_pipe);
 
         let init = WorkerInit {
             role,
@@ -119,7 +233,7 @@ impl MlWorkerClient {
             return Err(CoreError::Config(format!("failed writing ml-worker init: {e}")));
         }
 
-        match read_frame::<_, WorkerResponse>(&mut stdout) {
+        match read_response_frame(&mut stdout) {
             Ok(WorkerResponse::Ready) => Ok(Self {
                 child,
                 stdin: Some(stdin),
@@ -150,7 +264,7 @@ impl MlWorkerClient {
             .ok_or_else(|| CoreError::Config("ml-worker channel already closed".into()))?;
         write_frame(stdin, req)
             .map_err(|e| CoreError::Config(format!("ml-worker write failed: {e}")))?;
-        let resp: WorkerResponse = read_frame(&mut self.stdout)
+        let resp: WorkerResponse = read_response_frame(&mut self.stdout)
             .map_err(|e| CoreError::Config(format!("ml-worker read failed: {e}")))?;
         if let WorkerResponse::Error { message } = resp {
             return Err(CoreError::Config(message));
@@ -213,17 +327,18 @@ pub fn find_spec(profile: ModelProfile, role: ModelRole) -> Result<crate::ml::re
         .ok_or_else(|| CoreError::Config(format!("missing model spec for {:?}", role)))
 }
 
-fn lower_worker_process_priority() {
-    let _ = thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Min);
+/// Gently lowers OS scheduling priority for dedicated background worker threads/processes
+/// without starving CPU execution or breaking macOS QoS classes.
+///
+/// NOTE: Only call this on dedicated worker threads (e.g. Rayon pools or `--ml-worker`),
+/// NEVER on shared Tokio `spawn_blocking` threads.
+pub(crate) fn lower_background_thread_priority() {
     #[cfg(target_os = "macos")]
     {
-        // QOS_CLASS_UTILITY (0x11) tells XNU to schedule this worker and the intra-op pthreads
-        // spawned by ONNX Runtime onto Efficiency cores / low-power P-states rather than blasting fans.
         const QOS_CLASS_UTILITY: u32 = 0x11;
         extern "C" {
             fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
         }
-        // SAFETY: Standard libsystem_pthread call setting the calling thread's QoS class.
         unsafe {
             let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
         }
@@ -233,26 +348,37 @@ fn lower_worker_process_priority() {
         extern "C" {
             fn nice(inc: i32) -> i32;
         }
-        // SAFETY: Standard libc `nice` call lowering background worker scheduling priority.
         unsafe {
-            let _ = nice(10);
+            let _ = nice(5);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
 }
 
 /// Stdio worker loop invoked via `<binary> --ml-worker`.
 pub fn run_ml_worker_stdio() -> Result<()> {
-    lower_worker_process_priority();
+    lower_background_thread_priority();
 
     let stdin_raw = io::stdin();
     let stdout_raw = io::stdout();
-    let mut reader = BufReader::new(stdin_raw.lock());
-    let mut writer = BufWriter::new(stdout_raw.lock());
+    let mut reader = BufReader::with_capacity(IPC_STREAM_BUF_BYTES, stdin_raw.lock());
+    let mut writer = BufWriter::with_capacity(IPC_STREAM_BUF_BYTES, stdout_raw.lock());
 
     let init: WorkerInit = match read_frame(&mut reader) {
         Ok(i) => i,
         Err(e) => {
-            let _ = write_frame(
+            let _ = write_response_frame(
                 &mut writer,
                 &WorkerResponse::Error {
                     message: format!("invalid ml-worker init frame: {e}"),
@@ -268,7 +394,7 @@ pub fn run_ml_worker_stdio() -> Result<()> {
     }
 
     let mut model = match init.role {
-        ModelRole::Embedder => match OnnxEmbedder::load(
+        ModelRole::Embedder => match OnnxEmbedder::load_for_worker(
             &init.models_dir,
             init.profile,
             init.ort_lib_path.as_deref(),
@@ -276,7 +402,7 @@ pub fn run_ml_worker_stdio() -> Result<()> {
         ) {
             Ok(m) => LoadedModel::Embedder(m),
             Err(e) => {
-                let _ = write_frame(
+                let _ = write_response_frame(
                     &mut writer,
                     &WorkerResponse::Error {
                         message: e.to_string(),
@@ -285,7 +411,7 @@ pub fn run_ml_worker_stdio() -> Result<()> {
                 return Err(e);
             }
         },
-        ModelRole::Reranker => match OnnxReranker::load(
+        ModelRole::Reranker => match OnnxReranker::load_for_worker(
             &init.models_dir,
             init.profile,
             init.ort_lib_path.as_deref(),
@@ -293,7 +419,7 @@ pub fn run_ml_worker_stdio() -> Result<()> {
         ) {
             Ok(m) => LoadedModel::Reranker(m),
             Err(e) => {
-                let _ = write_frame(
+                let _ = write_response_frame(
                     &mut writer,
                     &WorkerResponse::Error {
                         message: e.to_string(),
@@ -304,7 +430,7 @@ pub fn run_ml_worker_stdio() -> Result<()> {
         },
     };
 
-    write_frame(&mut writer, &WorkerResponse::Ready)
+    write_response_frame(&mut writer, &WorkerResponse::Ready)
         .map_err(|e| CoreError::Config(format!("ml-worker failed sending Ready: {e}")))?;
 
     loop {
@@ -359,9 +485,41 @@ pub fn run_ml_worker_stdio() -> Result<()> {
             },
         };
 
-        write_frame(&mut writer, &resp)
+        write_response_frame(&mut writer, &resp)
             .map_err(|e| CoreError::Config(format!("ml-worker failed writing response: {e}")))?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_vector_response_frame_roundtrips_cleanly() {
+        let orig = vec![vec![0.25_f32, -0.5, 0.75, 0.0], vec![1.0, -1.0, 0.125, -0.875]];
+        let mut buf = Vec::new();
+        write_response_frame(
+            &mut buf,
+            &WorkerResponse::Vectors {
+                vectors: orig.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(buf[4], FRAME_TAG_VECTORS_F32LE);
+        let decoded = read_response_frame(&mut io::Cursor::new(&buf)).unwrap();
+        match decoded {
+            WorkerResponse::Vectors { vectors } => assert_eq!(vectors, orig),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let mut ready_buf = Vec::new();
+        write_response_frame(&mut ready_buf, &WorkerResponse::Ready).unwrap();
+        assert_eq!(ready_buf[4], FRAME_TAG_JSON);
+        assert!(matches!(
+            read_response_frame(&mut io::Cursor::new(&ready_buf)).unwrap(),
+            WorkerResponse::Ready
+        ));
+    }
 }

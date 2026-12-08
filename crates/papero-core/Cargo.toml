@@ -27,7 +27,6 @@ sha2.workspace = true
 strsim.workspace = true
 tantivy.workspace = true
 thiserror.workspace = true
-thread-priority.workspace = true
 tokio.workspace = true
 tokenizers.workspace = true
 tracing.workspace = true

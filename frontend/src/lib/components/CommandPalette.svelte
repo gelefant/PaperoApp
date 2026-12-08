@@ -39,6 +39,7 @@
   let query = $state('');
   let activeIdx = $state(0);
   let inputEl = $state<HTMLInputElement | undefined>(undefined);
+  let listEl = $state<HTMLDivElement | undefined>(undefined);
 
   function fold(raw: string): string {
     return raw
@@ -56,13 +57,15 @@
     exec: () => void;
   }
 
-  const foldedDocHaystacks = $derived.by((): string[] =>
-    documents.map((doc) =>
+  const foldedDocHaystacks = $derived.by((): string[] => {
+    if (!open) return [];
+    return documents.map((doc) =>
       fold(`${doc.title} ${doc.authors_summary} ${doc.year ?? ''} ${doc.msc_primary ?? ''}`)
-    )
-  );
+    );
+  });
 
   const rows = $derived.by((): PaletteRow[] => {
+    if (!open) return [];
     const tokens = fold(query)
       .split(/\s+/)
       .filter((t) => t.length > 0);
@@ -170,16 +173,29 @@
     }
   });
 
+  function scrollActiveIntoView() {
+    void tick().then(() => {
+      const el = listEl?.querySelector<HTMLElement>('.cp-row.active');
+      el?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
       onClose();
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (rows.length > 0) activeIdx = (activeIdx + 1) % rows.length;
+      if (rows.length > 0) {
+        activeIdx = (activeIdx + 1) % rows.length;
+        scrollActiveIntoView();
+      }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (rows.length > 0) activeIdx = (activeIdx - 1 + rows.length) % rows.length;
+      if (rows.length > 0) {
+        activeIdx = (activeIdx - 1 + rows.length) % rows.length;
+        scrollActiveIntoView();
+      }
     } else if (e.key === 'Enter') {
       e.preventDefault();
       rows[activeIdx]?.exec();
@@ -215,7 +231,7 @@
         <kbd class="cp-kbd">Esc</kbd>
       </div>
 
-      <div class="cp-list" role="listbox">
+      <div class="cp-list" role="listbox" bind:this={listEl}>
         {#if rows.length === 0}
           <div class="cp-empty">
             {lang === 'en' ? 'No matching items.' : 'Nessun elemento corrispondente.'}

@@ -350,17 +350,63 @@ case "${TARGET}" in
       cp -L "${tool_path}" "${RESOURCES_DIR}/${tool}"
       chmod 755 "${RESOURCES_DIR}/${tool}"
     done
-    # Bundle libdjvulibre.so.21 cleanly if present so AppImage is portable
-    libdjvu_path="$(ldd "$(command -v ddjvu)" | awk '/libdjvulibre/{print $3; exit}' || true)"
-    if [[ -n "${libdjvu_path}" && -f "${libdjvu_path}" ]]; then
-      libdjvu_base="$(basename "${libdjvu_path}")"
-      cp -L "${libdjvu_path}" "${RESOURCES_DIR}/${libdjvu_base}"
-      if command -v patchelf >/dev/null 2>&1; then
-        for tool in ddjvu djvused djvutxt; do
-          patchelf --set-rpath '$ORIGIN' "${RESOURCES_DIR}/${tool}" || true
-        done
-      fi
-    fi
+    # Bundle libdjvulibre + transitive non-glibc image codecs (libjpeg, libtiff, etc.) so
+    # AppImage / .deb bundles remain self-contained across Ubuntu/Fedora/Arch releases.
+    python3 - "${RESOURCES_DIR}" <<'PY'
+import os, re, shutil, subprocess, sys
+
+res_dir = os.path.abspath(sys.argv[1])
+SYSTEM_LIB_PREFIXES = (
+    "linux-vdso.so",
+    "ld-linux",
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "librt.so",
+    "libpthread.so",
+    "libresolv.so",
+    "libgcc_s.so",
+    "libstdc++.so",
+)
+
+def is_system_lib(name: str) -> bool:
+    return any(name.startswith(pref) for pref in SYSTEM_LIB_PREFIXES)
+
+def ldd_deps(path: str) -> list[tuple[str, str]]:
+    out = subprocess.check_output(["ldd", path], text=True, stderr=subprocess.DEVNULL)
+    found = []
+    for line in out.splitlines():
+        m = re.match(r"^\s*(\S+)\s+=>\s+(\S+)\s+\(", line)
+        if m and os.path.isfile(m.group(2)):
+            found.append((m.group(1), m.group(2)))
+    return found
+
+bins = [os.path.join(res_dir, b) for b in ("ddjvu", "djvused", "djvutxt")]
+queue = list(bins)
+seen = set()
+copied = []
+
+while queue:
+    item = queue.pop(0)
+    if item in seen:
+        continue
+    seen.add(item)
+    for soname, real_src in ldd_deps(item):
+        if is_system_lib(soname):
+            continue
+        dst = os.path.join(res_dir, soname)
+        if not os.path.exists(dst):
+            shutil.copy2(os.path.realpath(real_src), dst)
+            os.chmod(dst, 0o755)
+            copied.append(dst)
+            queue.append(dst)
+
+if shutil.which("patchelf"):
+    for target in bins + copied:
+        subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", target], check=False)
+
+print(f"    Staged {len(copied)} Linux ELF shared library dependency(ies) for DjVuLibre.")
+PY
     ;;
 
   *)

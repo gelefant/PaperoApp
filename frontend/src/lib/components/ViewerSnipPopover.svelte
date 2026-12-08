@@ -243,6 +243,8 @@
     z-index: 38;
     width: 330px;
     max-width: calc(100% - 24px);
+    max-height: calc(100% - 24px);
+    overflow-y: auto;
     padding: 9px 10px;
     border-radius: 9px;
     background: var(--bg-panel);

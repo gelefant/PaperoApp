@@ -103,7 +103,7 @@
               {#if isSecondary}
                 <span class="split-badge" title={tr(lang, 'splitRightBadgeTip')}>◫</span>
               {/if}
-              <span>{tab.title}</span>
+              <span class="tab-title-text">{tab.title}</span>
             </button>
             <button
               type="button"
@@ -317,6 +317,7 @@
     border-radius: 6px 6px 0 0;
     background: var(--bg-muted);
     max-width: 240px;
+    min-width: 0;
   }
   .tab.active {
     background: var(--bg);
@@ -331,9 +332,15 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    flex: 1;
+    min-width: 0;
     border: none;
     background: transparent;
     padding: 5px 8px;
+    overflow: hidden;
+  }
+  .tab-title-text {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -349,6 +356,7 @@
     padding: 4px 6px;
     font-size: 14px;
     color: var(--text-muted);
+    flex-shrink: 0;
   }
   .viewer-panes {
     flex: 1;

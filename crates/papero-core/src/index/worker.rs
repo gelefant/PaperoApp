@@ -19,7 +19,7 @@ use crate::ml::{profile_is_ready, LazyModelSlot, ModelProfile, OnnxEmbedder};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use thread_priority::{set_current_thread_priority, ThreadPriority};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 struct QueuedExtractJob {
@@ -48,7 +48,6 @@ pub fn run_extract_bm25_queue(
     config: &AppConfig,
     control: Option<&ScanControl>,
 ) -> Result<WorkerBatchReport> {
-    let _ = set_current_thread_priority(ThreadPriority::Min);
     let default_ctrl = ScanControl::new();
     let ctrl = control.unwrap_or(&default_ctrl);
 
@@ -62,7 +61,7 @@ pub fn run_extract_bm25_queue(
         .num_threads(config.max_worker_threads.max(1))
         .stack_size(8 * 1024 * 1024)
         .start_handler(|_| {
-            let _ = set_current_thread_priority(ThreadPriority::Min);
+            crate::ml::worker::lower_background_thread_priority();
         })
         .build()
         .map_err(|e| CoreError::Extract(format!("failed to build worker pool: {e}")))?;
@@ -212,6 +211,7 @@ pub fn run_extract_bm25_queue(
         }
 
         let mut bm25_batch: Vec<Bm25Passage> = Vec::new();
+        let mut replaced_file_ids: Vec<u64> = Vec::new();
         {
             let w = db.writer();
             for (job, res) in chunk.iter().zip(results) {
@@ -221,6 +221,7 @@ pub fn run_extract_bm25_queue(
                 report.processed += 1;
                 match res {
                     Ok(prep) => {
+                        replaced_file_ids.push(job.file_id as u64);
                         let inserted_ids = replace_file_pages_and_passages(
                             &w,
                             job.file_id,
@@ -280,9 +281,14 @@ pub fn run_extract_bm25_queue(
             }
         }
 
-        if !bm25_batch.is_empty() {
-            report.passages_indexed += bm25_batch.len();
-            bm25.add_passages(&bm25_batch)?;
+        if !replaced_file_ids.is_empty() || !bm25_batch.is_empty() {
+            for fid in &replaced_file_ids {
+                bm25.delete_file(*fid)?;
+            }
+            if !bm25_batch.is_empty() {
+                report.passages_indexed += bm25_batch.len();
+                bm25.add_passages(&bm25_batch)?;
+            }
             bm25.commit()?;
         }
     }
@@ -301,7 +307,10 @@ fn load_queued_extract_jobs(db: &Database) -> Result<Vec<QueuedExtractJob>> {
          FROM index_jobs j
          JOIN files f ON f.id = j.file_id
          JOIN source_roots sr ON sr.id = f.root_id
-         WHERE j.stage = 'extract_bm25' AND j.status = 'queued' AND sr.is_reachable = 1
+         WHERE j.stage = 'extract_bm25'
+           AND j.status = 'queued'
+           AND sr.is_reachable = 1
+           AND sr.is_enabled = 1
          ORDER BY j.priority ASC, j.id ASC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -342,6 +351,7 @@ pub fn count_embed_progress(db: &Database, profile: ModelProfile) -> Result<(i64
          FROM files f
          JOIN source_roots sr ON sr.id = f.root_id
          WHERE sr.is_reachable = 1
+           AND sr.is_enabled = 1
            AND f.has_text_layer = 1"
     );
     let pair = r.query_row(&sql, [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
@@ -373,8 +383,8 @@ pub fn run_embed_queue(
     )
 }
 
-/// Same as [`run_embed_queue`], invoking `on_progress` whenever completed embeddings are flushed
-/// to disk or when the worker starts/finishes/pauses.
+/// Same as [`run_embed_queue`], invoking `on_progress(inflight_uncommitted_files)` as files
+/// complete in memory and whenever checkpoints/flushes commit to disk.
 #[allow(clippy::too_many_arguments)]
 pub fn run_embed_queue_with_progress(
     db: &Database,
@@ -384,9 +394,8 @@ pub fn run_embed_queue_with_progress(
     profile: ModelProfile,
     config: &AppConfig,
     control: Option<&ScanControl>,
-    on_progress: Option<&(dyn Fn() + Sync)>,
+    on_progress: Option<&(dyn Fn(usize) + Sync)>,
 ) -> Result<WorkerBatchReport> {
-    let _ = set_current_thread_priority(ThreadPriority::Min);
     let mut report = WorkerBatchReport::default();
     if !profile_is_ready(models_dir, profile) {
         return Ok(report);
@@ -404,74 +413,90 @@ pub fn run_embed_queue_with_progress(
     let jobs = load_pending_embed_jobs(db, stage, embedded_col)?;
     if jobs.is_empty() {
         if let Some(cb) = on_progress {
-            cb();
+            cb(0);
         }
         return Ok(report);
     }
     if let Some(cb) = on_progress {
-        cb();
+        cb(0);
     }
 
     let default_ctrl = ScanControl::new();
     let ctrl = control.unwrap_or(&default_ctrl);
-    let batch_size = match profile {
-        ModelProfile::Light => 32usize,
-        ModelProfile::Quality => 16usize,
+    let ipc_batch_size = match profile {
+        ModelProfile::Light => 64usize,
+        ModelProfile::Quality => 24usize,
     };
-    // Cap background ONNX intra-op threads so `--ml-worker` runs quietly on Efficiency / low-power cores.
-    let intra_threads = config.max_worker_threads.div_ceil(2).clamp(1, 3);
+    let intra_threads = config.max_worker_threads.clamp(2, 8);
     let ort_lib = config.onnxruntime_lib_path.as_deref();
 
-    const FLUSH_PASSAGE_THRESHOLD: usize = 1_200;
-    const FLUSH_FILE_THRESHOLD: usize = 10;
+    const WINDOW_FILES: usize = 16;
+    const CHECKPOINT_PASSAGE_THRESHOLD: usize = 3_500;
+    const CHECKPOINT_FILE_THRESHOLD: usize = 48;
+    const CHECKPOINT_MAX_INTERVAL: Duration = Duration::from_secs(15);
+
     let mut pending_completed: Vec<(i64, Option<i64>)> = Vec::new();
     let mut buffered_passages: usize = 0;
+    let mut last_checkpoint = Instant::now();
 
-    for job in jobs {
-        if ctrl.is_paused() || ctrl.is_cancelled() {
-            flush_completed_embed_jobs(db, vector_index, embedded_col, &mut pending_completed)?;
-            buffered_passages = 0;
-            if let Some(cb) = on_progress {
-                cb();
-            }
-        }
-        if ctrl.wait_if_paused().is_err() || ctrl.is_cancelled() {
+    let mut stopped = false;
+    for window_jobs in jobs.chunks(WINDOW_FILES) {
+        if !handle_pause_or_cancel(
+            ctrl,
+            db,
+            vector_index,
+            embedded_col,
+            &mut pending_completed,
+            &mut buffered_passages,
+            &mut last_checkpoint,
+            on_progress,
+        )? {
             break;
         }
 
-        let mut passages = load_file_passages_for_embedding(db, job.file_id)?;
-        // Length-sort passages across the whole file so transformer batches avoid padding waste.
-        passages.sort_by_key(|(_, t)| t.len());
-
-        let mut to_upsert: Vec<(u64, Vec<f32>)> = Vec::with_capacity(passages.len());
-        let mut failed_err: Option<String> = None;
-        let mut stopped = false;
-
-        for chunk in passages.chunks(batch_size) {
-            if ctrl.is_paused() || ctrl.is_cancelled() {
-                flush_completed_embed_jobs(db, vector_index, embedded_col, &mut pending_completed)?;
-                buffered_passages = 0;
-                if let Some(cb) = on_progress {
-                    cb();
-                }
+        // Load passages across the multi-file window and length-sort across all files in the window
+        // so short/medium passages from different articles pack together with minimal padding waste.
+        let mut window_passages: Vec<(usize, u64, String)> = Vec::new();
+        for (local_job_idx, job) in window_jobs.iter().enumerate() {
+            let file_passages = load_file_passages_for_embedding(db, job.file_id)?;
+            window_passages.reserve(file_passages.len());
+            for (pid, text) in file_passages {
+                window_passages.push((local_job_idx, pid, text));
             }
-            if ctrl.wait_if_paused().is_err() || ctrl.is_cancelled() {
+        }
+        window_passages.sort_by_key(|(_, _, t)| t.len());
+
+        let mut per_job_upserts: Vec<Vec<(u64, Vec<f32>)>> =
+            vec![Vec::new(); window_jobs.len()];
+        let mut window_err: Option<String> = None;
+
+        for chunk in window_passages.chunks(ipc_batch_size) {
+            if !handle_pause_or_cancel(
+                ctrl,
+                db,
+                vector_index,
+                embedded_col,
+                &mut pending_completed,
+                &mut buffered_passages,
+                &mut last_checkpoint,
+                on_progress,
+            )? {
                 stopped = true;
                 break;
             }
-            let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
+            let texts: Vec<&str> = chunk.iter().map(|(_, _, t)| t.as_str()).collect();
             let emb_res = embedder_slot.with_model(
                 || OnnxEmbedder::load_isolated(models_dir, profile, ort_lib, intra_threads),
                 |emb| emb.embed_passages(&texts),
             );
             match emb_res {
                 Ok(vecs) => {
-                    for ((pid, _), vec) in chunk.iter().zip(vecs) {
-                        to_upsert.push((*pid, vec));
+                    for ((local_job_idx, pid, _), vec) in chunk.iter().zip(vecs) {
+                        per_job_upserts[*local_job_idx].push((*pid, vec));
                     }
                 }
                 Err(e) => {
-                    failed_err = Some(e.to_string());
+                    window_err = Some(e.to_string());
                     break;
                 }
             }
@@ -481,55 +506,180 @@ pub fn run_embed_queue_with_progress(
             break;
         }
 
-        report.processed += 1;
-
-        if let Some(err) = failed_err {
-            report.failed += 1;
-            if let Some(jid) = job.job_id {
-                let w = db.writer();
-                let _ = w.execute(
-                    "UPDATE index_jobs SET status = 'failed', attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
-                    params![err, jid],
-                );
+        if let Some(err) = window_err {
+            // Fall back to per-file isolation on unexpected inference failure so one bad job
+            // never blocks the rest of the window.
+            for job in window_jobs {
+                if !handle_pause_or_cancel(
+                    ctrl,
+                    db,
+                    vector_index,
+                    embedded_col,
+                    &mut pending_completed,
+                    &mut buffered_passages,
+                    &mut last_checkpoint,
+                    on_progress,
+                )? {
+                    stopped = true;
+                    break;
+                }
+                let mut file_passages = load_file_passages_for_embedding(db, job.file_id)?;
+                file_passages.sort_by_key(|(_, t)| t.len());
+                let mut file_upserts: Vec<(u64, Vec<f32>)> = Vec::with_capacity(file_passages.len());
+                let mut job_err: Option<String> = None;
+                for chunk in file_passages.chunks(ipc_batch_size) {
+                    let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
+                    match embedder_slot.with_model(
+                        || OnnxEmbedder::load_isolated(models_dir, profile, ort_lib, intra_threads),
+                        |emb| emb.embed_passages(&texts),
+                    ) {
+                        Ok(vecs) => {
+                            for ((pid, _), vec) in chunk.iter().zip(vecs) {
+                                file_upserts.push((*pid, vec));
+                            }
+                        }
+                        Err(e) => {
+                            job_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                report.processed += 1;
+                if let Some(e_msg) = job_err.or_else(|| {
+                    if file_passages.is_empty() {
+                        None
+                    } else if file_upserts.len() != file_passages.len() {
+                        Some(err.clone())
+                    } else {
+                        None
+                    }
+                }) {
+                    report.failed += 1;
+                    if let Some(jid) = job.job_id {
+                        let w = db.writer();
+                        let _ = w.execute(
+                            "UPDATE index_jobs SET status = 'failed', attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
+                            params![e_msg, jid],
+                        );
+                    }
+                    continue;
+                }
+                if !file_upserts.is_empty() {
+                    vector_index.upsert_in_memory(&file_upserts)?;
+                    report.passages_indexed += file_upserts.len();
+                    buffered_passages += file_upserts.len();
+                }
+                pending_completed.push((job.file_id, job.job_id));
+                report.succeeded += 1;
+                if let Some(cb) = on_progress {
+                    cb(pending_completed.len());
+                }
             }
-            continue;
-        }
-
-        if !to_upsert.is_empty() {
-            vector_index.upsert_in_memory(&to_upsert)?;
-            report.passages_indexed += to_upsert.len();
-            buffered_passages += to_upsert.len();
-        }
-
-        pending_completed.push((job.file_id, job.job_id));
-        report.succeeded += 1;
-
-        if buffered_passages >= FLUSH_PASSAGE_THRESHOLD
-            || pending_completed.len() >= FLUSH_FILE_THRESHOLD
-        {
-            flush_completed_embed_jobs(db, vector_index, embedded_col, &mut pending_completed)?;
-            buffered_passages = 0;
+            if stopped {
+                break;
+            }
+        } else {
+            let total_window_vecs: usize = per_job_upserts.iter().map(Vec::len).sum();
+            if total_window_vecs > 0 {
+                let mut flat_upserts: Vec<(u64, Vec<f32>)> = Vec::with_capacity(total_window_vecs);
+                for job_vecs in &mut per_job_upserts {
+                    flat_upserts.append(job_vecs);
+                }
+                vector_index.upsert_in_memory(&flat_upserts)?;
+                report.passages_indexed += flat_upserts.len();
+                buffered_passages += flat_upserts.len();
+            }
+            for job in window_jobs {
+                report.processed += 1;
+                report.succeeded += 1;
+                pending_completed.push((job.file_id, job.job_id));
+            }
             if let Some(cb) = on_progress {
-                cb();
+                cb(pending_completed.len());
+            }
+        }
+
+        if buffered_passages >= CHECKPOINT_PASSAGE_THRESHOLD
+            || pending_completed.len() >= CHECKPOINT_FILE_THRESHOLD
+            || (!pending_completed.is_empty()
+                && last_checkpoint.elapsed() >= CHECKPOINT_MAX_INTERVAL)
+        {
+            checkpoint_completed_embed_jobs(db, vector_index, embedded_col, &mut pending_completed)?;
+            buffered_passages = 0;
+            last_checkpoint = Instant::now();
+            if let Some(cb) = on_progress {
+                cb(0);
             }
         }
     }
 
     flush_completed_embed_jobs(db, vector_index, embedded_col, &mut pending_completed)?;
     if let Some(cb) = on_progress {
-        cb();
+        cb(0);
     }
 
     Ok(report)
 }
 
-fn flush_completed_embed_jobs(
+/// Handles `ScanControl` pause/cancel cleanly:
+/// - Short transient pauses (< 500 ms, such as an interactive user hybrid search query borrowing
+///   the embedder slot) resume directly from memory without rewriting or remapping `.usearch`.
+/// - Sustained pauses (>= 500 ms, e.g. user pause or rescan/metadata batch) or cancellations
+///   persist completed jobs and remap `VectorIndex` back to its 0-RAM `mmap` view before waiting.
+///
+/// Returns `Ok(true)` to continue running, or `Ok(false)` if cancelled.
+#[allow(clippy::too_many_arguments)]
+fn handle_pause_or_cancel(
+    ctrl: &ScanControl,
     db: &Database,
     vector_index: &VectorIndex,
     embedded_col: &str,
     pending_completed: &mut Vec<(i64, Option<i64>)>,
+    buffered_passages: &mut usize,
+    last_checkpoint: &mut Instant,
+    on_progress: Option<&(dyn Fn(usize) + Sync)>,
+) -> Result<bool> {
+    if ctrl.is_cancelled() {
+        flush_completed_embed_jobs(db, vector_index, embedded_col, pending_completed)?;
+        *buffered_passages = 0;
+        *last_checkpoint = Instant::now();
+        if let Some(cb) = on_progress {
+            cb(0);
+        }
+        return Ok(false);
+    }
+    if !ctrl.is_paused() {
+        return Ok(true);
+    }
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(25));
+        if ctrl.is_cancelled() {
+            flush_completed_embed_jobs(db, vector_index, embedded_col, pending_completed)?;
+            *buffered_passages = 0;
+            *last_checkpoint = Instant::now();
+            if let Some(cb) = on_progress {
+                cb(0);
+            }
+            return Ok(false);
+        }
+        if !ctrl.is_paused() {
+            return Ok(true);
+        }
+    }
+    flush_completed_embed_jobs(db, vector_index, embedded_col, pending_completed)?;
+    *buffered_passages = 0;
+    *last_checkpoint = Instant::now();
+    if let Some(cb) = on_progress {
+        cb(0);
+    }
+    Ok(ctrl.wait_if_paused().is_ok() && !ctrl.is_cancelled())
+}
+
+fn commit_completed_embed_rows(
+    db: &Database,
+    embedded_col: &str,
+    pending_completed: &mut Vec<(i64, Option<i64>)>,
 ) -> Result<()> {
-    vector_index.flush()?;
     if pending_completed.is_empty() {
         return Ok(());
     }
@@ -552,6 +702,26 @@ fn flush_completed_embed_jobs(
     Ok(())
 }
 
+fn checkpoint_completed_embed_jobs(
+    db: &Database,
+    vector_index: &VectorIndex,
+    embedded_col: &str,
+    pending_completed: &mut Vec<(i64, Option<i64>)>,
+) -> Result<()> {
+    vector_index.checkpoint()?;
+    commit_completed_embed_rows(db, embedded_col, pending_completed)
+}
+
+fn flush_completed_embed_jobs(
+    db: &Database,
+    vector_index: &VectorIndex,
+    embedded_col: &str,
+    pending_completed: &mut Vec<(i64, Option<i64>)>,
+) -> Result<()> {
+    vector_index.flush()?;
+    commit_completed_embed_rows(db, embedded_col, pending_completed)
+}
+
 fn load_pending_embed_jobs(
     db: &Database,
     stage: &str,
@@ -566,6 +736,7 @@ fn load_pending_embed_jobs(
          FROM files f
          JOIN source_roots sr ON sr.id = f.root_id
          WHERE sr.is_reachable = 1
+           AND sr.is_enabled = 1
            AND f.has_text_layer = 1
            AND f.{embedded_col} = 0
          ORDER BY f.id ASC"

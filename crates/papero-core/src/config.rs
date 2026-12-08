@@ -431,6 +431,35 @@ pub fn bundled_resource_dirs() -> Vec<PathBuf> {
 /// 2. Bundled application resource directories,
 /// 3. Standard Homebrew/system binary paths on macOS (where Finder `.app` launches omit Homebrew from `PATH`),
 /// 4. Plain executable name resolved via OS `PATH`.
+#[cfg(target_os = "linux")]
+fn is_usable_bundled_linux_binary(candidate: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+
+    static PROBE_CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&ok) = guard.get(candidate) {
+            return ok;
+        }
+    }
+    // Verify the bundled ELF binary does not fail with dynamic linker error (exit code 127)
+    // on distros with different SONAMEs; if it does, fall back cleanly to system PATH.
+    let usable = Command::new(candidate)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.code() != Some(127))
+        .unwrap_or(false);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(candidate.to_path_buf(), usable);
+    }
+    usable
+}
+
 pub fn resolve_external_tool(explicit: Option<&str>, tool_name: &str) -> String {
     if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return p.to_string();
@@ -448,6 +477,10 @@ pub fn resolve_external_tool(explicit: Option<&str>, tool_name: &str) -> String 
     for dir in bundled_resource_dirs() {
         let candidate = dir.join(&bin_name);
         if candidate.is_file() {
+            #[cfg(target_os = "linux")]
+            if !is_usable_bundled_linux_binary(&candidate) {
+                continue;
+            }
             return candidate.to_string_lossy().into_owned();
         }
     }

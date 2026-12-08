@@ -17,17 +17,26 @@
   let items = $state.raw<MissingClassicItem[]>([]);
   let loading = $state(false);
   let errorMsg = $state('');
+  let reqSeq = 0;
 
   async function loadClassics(cat = category) {
+    const seq = ++reqSeq;
     loading = true;
     errorMsg = '';
     try {
-      items = await api.getMissingClassics(cat, 60);
+      const next = await api.getMissingClassics(cat, 60);
+      if (seq === reqSeq) {
+        items = next;
+      }
     } catch (e) {
-      errorMsg = String(e);
-      items = [];
+      if (seq === reqSeq) {
+        errorMsg = String(e);
+        items = [];
+      }
     } finally {
-      loading = false;
+      if (seq === reqSeq) {
+        loading = false;
+      }
     }
   }
 
@@ -40,7 +49,6 @@
   function switchCategory(next: 'all' | 'paper' | 'book') {
     if (category === next) return;
     category = next;
-    void loadClassics(next);
   }
 
   function lookupUrlFor(item: MissingClassicItem): string {
@@ -353,6 +361,8 @@
   .cl-title {
     font-size: 13px;
     line-height: 1.35;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .cl-cite-count {
     font-size: 11px;
@@ -378,6 +388,7 @@
     font-size: 10.5px;
     background: var(--bg-muted);
     padding: 0 4px;
+    overflow-wrap: anywhere;
     border-radius: 4px;
   }
   .cl-item-foot {

@@ -49,8 +49,15 @@
   let downloadErr = $state('');
   let finishing = $state(false);
 
+  let wasWizardOpen = false;
   $effect(() => {
-    if (open && settings) {
+    if (!open) {
+      wasWizardOpen = false;
+      return;
+    }
+    if (!wasWizardOpen && settings) {
+      wasWizardOpen = true;
+      step = 1;
       selectedProfile = settings.ml_profile === 'quality' ? 'quality' : 'light';
       politeEmail = settings.polite_email ?? '';
       selectedLang = normalizeLang(settings.ui_language);
@@ -345,6 +352,8 @@
   }
   .wizard-card {
     width: min(620px, 100%);
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
     background: var(--bg-panel);
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -433,11 +442,15 @@
   .root-list li {
     display: flex;
     flex-direction: column;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .mono {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px;
     color: var(--text-muted);
+    overflow-wrap: anywhere;
+    word-break: break-all;
   }
   .profile-grid {
     display: grid;

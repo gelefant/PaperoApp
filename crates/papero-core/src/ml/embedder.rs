@@ -31,6 +31,28 @@ impl OnnxEmbedder {
         ort_lib_path: Option<&Path>,
         intra_threads: usize,
     ) -> Result<Self> {
+        Self::load_with_arena(models_dir, profile, ort_lib_path, intra_threads, false)
+    }
+
+    /// Loads the ONNX embedder inside the disposable `--ml-worker` child process with CPU arena
+    /// reuse enabled (eliminating per-batch `mmap`/`munmap` thrashing while still returning 100%
+    /// of worker process memory to the OS on idle unload).
+    pub(crate) fn load_for_worker(
+        models_dir: &Path,
+        profile: ModelProfile,
+        ort_lib_path: Option<&Path>,
+        intra_threads: usize,
+    ) -> Result<Self> {
+        Self::load_with_arena(models_dir, profile, ort_lib_path, intra_threads, true)
+    }
+
+    fn load_with_arena(
+        models_dir: &Path,
+        profile: ModelProfile,
+        ort_lib_path: Option<&Path>,
+        intra_threads: usize,
+        use_cpu_arena: bool,
+    ) -> Result<Self> {
         let spec = model_specs_for_profile(profile)
             .into_iter()
             .find(|s| s.role == ModelRole::Embedder)
@@ -66,7 +88,8 @@ impl OnnxEmbedder {
         }));
 
         let (env, _) = ensure_ort_environment(ort_lib_path)?;
-        let session = build_cpu_or_coreml_session(&env, &onnx_path, intra_threads.max(1))?;
+        let session =
+            build_cpu_or_coreml_session(&env, &onnx_path, intra_threads.max(1), use_cpu_arena)?;
         let needs_token_type_ids = session
             .inputs()
             .iter()
@@ -154,7 +177,10 @@ impl OnnxEmbedder {
     }
 
     fn embed_raw_batch(&mut self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
-        const EMBED_BATCH_SIZE: usize = 8;
+        let embed_batch_size: usize = match self.spec.profile {
+            ModelProfile::Light => 16,
+            ModelProfile::Quality => 8,
+        };
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -168,8 +194,8 @@ impl OnnxEmbedder {
         order.sort_by_key(|&idx| inputs[idx].len());
 
         let mut all_embeddings: Vec<Vec<f32>> = vec![Vec::new(); inputs.len()];
-        let mut chunk_buf: Vec<String> = Vec::with_capacity(EMBED_BATCH_SIZE);
-        for idx_chunk in order.chunks(EMBED_BATCH_SIZE) {
+        let mut chunk_buf: Vec<String> = Vec::with_capacity(embed_batch_size);
+        for idx_chunk in order.chunks(embed_batch_size) {
             chunk_buf.clear();
             for &orig_idx in idx_chunk {
                 chunk_buf.push(inputs[orig_idx].clone());
@@ -245,10 +271,13 @@ pub(crate) fn build_cpu_or_coreml_session(
     env: &ort::environment::Environment,
     onnx_path: &Path,
     intra_threads: usize,
+    use_cpu_arena: bool,
 ) -> Result<Session> {
-    // Use pure CPU execution provider with arena allocator & memory pattern disabled:
+    // Use pure CPU execution provider:
     // - CoreML EP recompiles & leaks shape-specific plans on dynamic transformer inputs (~1.9 GB).
-    // - Disabling CPU memory arena & memory pattern avoids retaining multi-hundred-MB transient buffers.
+    // - Inside the disposable `--ml-worker` subprocess (`use_cpu_arena = true`), enabling CPU arena
+    //   and memory pattern eliminates per-layer OS `mmap`/`munmap` thrashing while idle unload still
+    //   terminates the worker process and returns 100% of memory to the OS.
     Session::builder(env)
         .map_err(|e| CoreError::Config(format!("ORT Session::builder failed: {e}")))?
         .with_no_environment_execution_providers()
@@ -257,10 +286,10 @@ pub(crate) fn build_cpu_or_coreml_session(
         .map_err(|e| CoreError::Config(format!("ORT optimization level failed: {e}")))?
         .with_intra_threads(intra_threads)
         .map_err(|e| CoreError::Config(format!("ORT intra threads failed: {e}")))?
-        .with_memory_pattern(false)
+        .with_memory_pattern(use_cpu_arena)
         .map_err(|e| CoreError::Config(format!("ORT memory pattern failed: {e}")))?
         .with_execution_providers([ort::ep::CPU::default()
-            .with_arena_allocator(false)
+            .with_arena_allocator(use_cpu_arena)
             .build()])
         .map_err(|e| CoreError::Config(format!("ORT CPU EP config failed: {e}")))?
         .commit_from_file(onnx_path)

@@ -221,6 +221,13 @@ impl Bm25Index {
         Ok(())
     }
 
+    pub fn delete_file(&self, file_id: u64) -> Result<()> {
+        let mut guard = self.writer.lock().expect("bm25 writer mutex poisoned");
+        let writer = self.ensure_writer(&mut guard)?;
+        writer.delete_term(Term::from_field_u64(self.f_file_id, file_id));
+        Ok(())
+    }
+
     pub fn commit(&self) -> Result<()> {
         let writer_opt = {
             let mut guard = self.writer.lock().expect("bm25 writer mutex poisoned");

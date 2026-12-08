@@ -304,6 +304,7 @@ CREATE TABLE IF NOT EXISTS file_annotations (
     strokes_json       TEXT NOT NULL DEFAULT '[]',        -- JSON array of canonical [0,1] InkStroke vectors
     ink_transcript     TEXT NOT NULL DEFAULT '',          -- Transcribed handwriting text (OS OCR / Vision LLM)
     context_text       TEXT NOT NULL DEFAULT '',          -- Adjacent/underlying PDF/DjVu passage context
+    style_json         TEXT NOT NULL DEFAULT '{}',        -- Optional JSON typography style (font_family, font_size_pt)
     embed_light_blob   BLOB,                              -- Cached 384-d L2-normalized f32 embedding (light)
     embed_quality_blob BLOB,                              -- Cached 1024-d L2-normalized f32 embedding (quality)
     search_norm        TEXT NOT NULL DEFAULT '',          -- Math-diacritic-folded text for fast search

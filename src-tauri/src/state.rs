@@ -10,7 +10,7 @@ use papero_core::db::repos::roots::{
 };
 use papero_core::db::Database;
 use papero_core::error::Result;
-use papero_core::fs::scanner::{rescan_sources, ScanControl};
+use papero_core::fs::scanner::{rescan_sources_with_vectors, ScanControl};
 use papero_core::fs::watcher::{FsChangeBatch, RootWatcher};
 use papero_core::index::bm25::Bm25Index;
 use papero_core::index::vector::VectorIndex;
@@ -22,7 +22,7 @@ use papero_core::ml::{LazyModelSlot, ModelProfile, OnnxEmbedder, OnnxReranker};
 use papero_core::viewer::djvu_cache::DjvuCache;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -109,6 +109,7 @@ pub struct AppState {
     pub viewer_file_cache: Mutex<VecDeque<(i64, CachedViewerFile)>>,
     pub clients: RwLock<Arc<WaterfallClients>>,
     pub scan_control: Mutex<Option<Arc<ScanControl>>>,
+    pub scan_run_mutex: Arc<tokio::sync::Mutex<()>>,
     pub metadata_run_mutex: Arc<tokio::sync::Mutex<()>>,
     pub metadata_batch_cancel: Arc<AtomicBool>,
     pub bg_metadata_cancel: Arc<AtomicBool>,
@@ -120,6 +121,7 @@ pub struct AppState {
     pub embed_user_paused: AtomicBool,
     pub embed_worker_running: Arc<AtomicBool>,
     pub embed_worker_reschedule: Arc<AtomicBool>,
+    pub embed_inflight_files: AtomicI64,
     pub watcher: Mutex<Option<RootWatcher>>,
     pub watcher_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     pub app_handle: Mutex<Option<AppHandle>>,
@@ -191,6 +193,7 @@ impl AppState {
             viewer_file_cache: Mutex::new(VecDeque::with_capacity(VIEWER_FILE_CACHE_CAPACITY)),
             clients: RwLock::new(clients),
             scan_control: Mutex::new(None),
+            scan_run_mutex: Arc::new(tokio::sync::Mutex::new(())),
             metadata_run_mutex: Arc::new(tokio::sync::Mutex::new(())),
             metadata_batch_cancel: Arc::new(AtomicBool::new(false)),
             bg_metadata_cancel: Arc::new(AtomicBool::new(false)),
@@ -202,6 +205,7 @@ impl AppState {
             embed_user_paused: AtomicBool::new(false),
             embed_worker_running: Arc::new(AtomicBool::new(false)),
             embed_worker_reschedule: Arc::new(AtomicBool::new(false)),
+            embed_inflight_files: AtomicI64::new(0),
             watcher: Mutex::new(None),
             watcher_task: Mutex::new(None),
             app_handle: Mutex::new(None),
@@ -249,6 +253,7 @@ impl AppState {
 
     pub fn cancel_embed_worker(&self) {
         self.embed_worker_reschedule.store(false, Ordering::SeqCst);
+        self.embed_inflight_files.store(0, Ordering::SeqCst);
         let mut slot = self.embed_control.lock().expect("embed_control poisoned");
         slot.cancel();
         let next = Arc::new(ScanControl::new());
@@ -420,29 +425,51 @@ impl AppState {
             while rx.recv().await.is_some() {
                 tokio::time::sleep(Duration::from_millis(350)).await;
                 while rx.try_recv().is_ok() {}
+                while st.is_foreground_batch_active() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    while rx.try_recv().is_ok() {}
+                }
+                let _scan_guard = st.scan_run_mutex.lock().await;
                 if st.is_foreground_batch_active() {
                     continue;
                 }
                 let db = Arc::clone(&st.db);
                 let bm25 = Arc::clone(&st.bm25);
+                let v_light = Arc::clone(&st.vector_light);
+                let v_quality = Arc::clone(&st.vector_quality);
                 let cfg = st.config.read().expect("config poisoned").clone();
                 let has_changes = tokio::task::spawn_blocking(move || -> bool {
-                    let Ok(summary) = rescan_sources(&db, Some(&bm25), None, None) else {
+                    let Ok(summary) = rescan_sources_with_vectors(
+                        &db,
+                        Some(&bm25),
+                        &[v_light.as_ref(), v_quality.as_ref()],
+                        None,
+                        None,
+                    ) else {
                         return false;
                     };
                     let _ = run_extract_bm25_queue(&db, &bm25, &cfg, None);
-                    summary.cnt_new + summary.cnt_modified + summary.cnt_moved_renamed + summary.cnt_removed > 0
+                    summary.cnt_new
+                        + summary.cnt_modified
+                        + summary.cnt_moved_renamed
+                        + summary.cnt_removed
+                        > 0
                 })
                 .await
                 .unwrap_or(false);
+                drop(_scan_guard);
                 if has_changes {
                     st.invalidate_viewer_file_cache();
+                    if let Ok(mut rel_cache) = st.relations_scan_cache.lock() {
+                        rel_cache.clear();
+                    }
                     st.schedule_auto_backup();
                     if let Ok(g) = st.app_handle.lock() {
                         if let Some(app) = g.as_ref() {
                             let _ = app.emit("library-fs-updated", ());
                         }
                     }
+                    crate::commands::search::spawn_background_embedder(Arc::clone(&st));
                 }
             }
         });
@@ -832,6 +859,10 @@ impl AppState {
             if queued_count <= 0 || state.is_foreground_batch_active() {
                 return;
             }
+            let _scan_guard = state.scan_run_mutex.lock().await;
+            if state.is_foreground_batch_active() {
+                return;
+            }
 
             let db = Arc::clone(&state.db);
             let bm25 = Arc::clone(&state.bm25);
@@ -889,6 +920,7 @@ impl AppState {
             viewer_file_cache: Mutex::new(VecDeque::with_capacity(VIEWER_FILE_CACHE_CAPACITY)),
             clients: RwLock::new(clients),
             scan_control: Mutex::new(None),
+            scan_run_mutex: Arc::new(tokio::sync::Mutex::new(())),
             metadata_run_mutex: Arc::new(tokio::sync::Mutex::new(())),
             metadata_batch_cancel: Arc::new(AtomicBool::new(false)),
             bg_metadata_cancel: Arc::new(AtomicBool::new(false)),
@@ -900,6 +932,7 @@ impl AppState {
             embed_user_paused: AtomicBool::new(false),
             embed_worker_running: Arc::new(AtomicBool::new(false)),
             embed_worker_reschedule: Arc::new(AtomicBool::new(false)),
+            embed_inflight_files: AtomicI64::new(0),
             watcher: Mutex::new(None),
             watcher_task: Mutex::new(None),
             app_handle: Mutex::new(None),

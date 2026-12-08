@@ -415,19 +415,23 @@ where
             control,
             &mut progress_cb,
         ),
-        "djvu" => run_ocr_djvu(
-            &loc.abs_path,
-            file_id,
-            &env.tesseract_path,
-            config.djvused_bin.as_deref(),
-            config.ddjvu_bin.as_deref(),
-            &lang_arg,
-            dpi,
-            max_pages,
-            &ocr_tmp_dir,
-            control,
-            &mut progress_cb,
-        ),
+        "djvu" => {
+            let existing_page_meta = load_existing_page_meta_map(db, file_id);
+            run_ocr_djvu(
+                &loc.abs_path,
+                file_id,
+                &env.tesseract_path,
+                config.djvused_bin.as_deref(),
+                config.ddjvu_bin.as_deref(),
+                &lang_arg,
+                dpi,
+                max_pages,
+                &ocr_tmp_dir,
+                &existing_page_meta,
+                control,
+                &mut progress_cb,
+            )
+        }
         other => Err(CoreError::CorruptFile(format!(
             "unsupported format for OCR: {other}"
         ))),
@@ -583,6 +587,7 @@ pub fn enqueue_ocr_for_scanned_files(conn: &Connection) -> Result<usize> {
          FROM files f
          JOIN source_roots sr ON sr.id = f.root_id
          WHERE sr.is_reachable = 1
+           AND sr.is_enabled = 1
            AND f.has_text_layer = 0
            AND f.ocr_status = 'none'
            AND f.index_state IN ('bm25_done', 'ready')
@@ -620,7 +625,7 @@ where
             "SELECT f.id
              FROM files f
              JOIN source_roots sr ON sr.id = f.root_id
-             WHERE sr.is_reachable = 1 AND f.ocr_status = 'queued'
+             WHERE sr.is_reachable = 1 AND sr.is_enabled = 1 AND f.ocr_status = 'queued'
              ORDER BY f.id ASC",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
@@ -748,6 +753,34 @@ where
     Ok((real_total_pages, pages))
 }
 
+fn load_existing_page_meta_map(
+    db: &Database,
+    file_id: i64,
+) -> std::collections::HashMap<u32, (f32, f32, Option<String>)> {
+    let r = db.reader();
+    let mut out = std::collections::HashMap::new();
+    let Ok(mut stmt) = r.prepare(
+        "SELECT page_ord, width_pts, height_pts, printed_label
+         FROM file_pages
+         WHERE file_id = ?1",
+    ) else {
+        return out;
+    };
+    if let Ok(rows) = stmt.query_map(params![file_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)? as u32,
+            row.get::<_, f64>(1)? as f32,
+            row.get::<_, f64>(2)? as f32,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    }) {
+        for item in rows.flatten() {
+            out.insert(item.0, (item.1, item.2, item.3));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_ocr_djvu<F>(
     djvu_path: &Path,
@@ -759,19 +792,25 @@ fn run_ocr_djvu<F>(
     dpi: u32,
     max_pages: Option<u32>,
     ocr_tmp_dir: &Path,
+    existing_page_meta: &std::collections::HashMap<u32, (f32, f32, Option<String>)>,
     control: Option<&ScanControl>,
     progress_cb: &mut F,
 ) -> Result<(u32, Vec<ExtractedPage>)>
 where
     F: FnMut(OcrProgressEvent),
 {
+    use crate::extract::djvu::{
+        classify_djvu_cli_failure, configure_djvu_tool_env, prepare_cli_input_path,
+    };
+
     let djvused = resolve_external_tool(djvused_bin, "djvused");
     let ddjvu = resolve_external_tool(ddjvu_bin, "ddjvu");
+    let prepared_input = prepare_cli_input_path(djvu_path)?;
 
     let mut count_cmd = Command::new(&djvused);
-    configure_background_command(&mut count_cmd);
+    configure_djvu_tool_env(&mut count_cmd, &djvused);
     let count_out = count_cmd
-        .arg(djvu_path)
+        .arg(prepared_input.path())
         .arg("-u")
         .arg("-e")
         .arg("n")
@@ -783,12 +822,15 @@ where
             detail: e.to_string(),
         })?;
     if !count_out.status.success() {
-        return Err(CoreError::CorruptFile(format!(
-            "djvused failed on {}",
-            djvu_path.display()
-        )));
+        return Err(classify_djvu_cli_failure(
+            "djvused",
+            &djvused,
+            count_out.status,
+            &count_out.stderr,
+        ));
     }
     let real_total_pages: u32 = String::from_utf8_lossy(&count_out.stdout)
+        .trim_start_matches('\u{feff}')
         .trim()
         .parse()
         .map_err(|_| CoreError::CorruptFile("invalid DjVu page count".into()))?;
@@ -811,12 +853,12 @@ where
         let _guard = TempOcrFile::new(tmp_pnm_path.clone());
 
         let mut ddjvu_cmd = Command::new(&ddjvu);
-        configure_background_command(&mut ddjvu_cmd);
+        configure_djvu_tool_env(&mut ddjvu_cmd, &ddjvu);
         let ddjvu_out = ddjvu_cmd
             .arg("-format=pnm")
             .arg(format!("-page={page_ord}"))
             .arg(format!("-scale={dpi}"))
-            .arg(djvu_path)
+            .arg(prepared_input.path())
             .arg(&tmp_pnm_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -826,14 +868,26 @@ where
                 detail: e.to_string(),
             })?;
         if !ddjvu_out.status.success() {
-            let stderr = String::from_utf8_lossy(&ddjvu_out.stderr).trim().to_string();
-            return Err(CoreError::Extract(format!(
-                "ddjvu PNM render p.{page_ord} failed: {stderr}"
-            )));
+            return Err(classify_djvu_cli_failure(
+                "ddjvu",
+                &ddjvu,
+                ddjvu_out.status,
+                &ddjvu_out.stderr,
+            ));
         }
 
+        let (width_pts, height_pts, printed_label) = existing_page_meta
+            .get(&page_ord)
+            .cloned()
+            .unwrap_or((0.0, 0.0, None));
         let tsv = invoke_tesseract_tsv(tesseract_bin, &tmp_pnm_path, lang_arg, dpi)?;
-        pages.push(parse_tesseract_tsv(&tsv, page_ord, 0.0, 0.0, None)?);
+        pages.push(parse_tesseract_tsv(
+            &tsv,
+            page_ord,
+            width_pts,
+            height_pts,
+            printed_label,
+        )?);
     }
 
     Ok((real_total_pages, pages))

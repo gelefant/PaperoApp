@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import type { FileAnnotation, InkStroke } from './types';
 import {
+  boxIntersectsAnyBox,
   canonicalRectToViewportRect,
   canonicalToViewportPoint,
+  computeCornerResizedRect,
+  computeMovedRect,
   computeStrokesBoundingRect,
   findInkAnnotationsToMerge,
   hitTestStrokesForErase,
   joinOrderedWordBoxes,
+  resolveVisualNoteRect,
   simplifyStrokePoints,
   strokeToViewportSvgPath,
+  viewportRectToCanonicalRect,
   viewportToCanonicalPoint,
   wordOverlapsAnyBox,
 } from './viewerInkUtils';
@@ -54,6 +59,47 @@ describe('viewerInkUtils', () => {
     expect(r90.y).toBeCloseTo(0.1, 5);
     expect(r90.w).toBeCloseTo(0.1, 5);
     expect(r90.h).toBeCloseTo(0.3, 5);
+
+    for (const rot of [0, 90, 180, 270]) {
+      const orig = { x: 0.18, y: 0.24, w: 0.32, h: 0.14 };
+      const vp = canonicalRectToViewportRect(orig, rot);
+      const back = viewportRectToCanonicalRect(vp, rot);
+      expect(back.x).toBeCloseTo(orig.x, 5);
+      expect(back.y).toBeCloseTo(orig.y, 5);
+      expect(back.w).toBeCloseTo(orig.w, 5);
+      expect(back.h).toBeCloseTo(orig.h, 5);
+    }
+  });
+
+  it('resizes visual text boxes from all 4 corners and upgrades legacy pin rects', () => {
+    const start = { x: 0.2, y: 0.3, w: 0.3, h: 0.15 };
+
+    const se = computeCornerResizedRect(start, 'se', 0.1, 0.05);
+    expect(se.x).toBeCloseTo(0.2, 5);
+    expect(se.y).toBeCloseTo(0.3, 5);
+    expect(se.w).toBeCloseTo(0.4, 5);
+    expect(se.h).toBeCloseTo(0.2, 5);
+
+    const nw = computeCornerResizedRect(start, 'nw', -0.05, -0.1);
+    expect(nw.x).toBeCloseTo(0.15, 5);
+    expect(nw.y).toBeCloseTo(0.2, 5);
+    expect(nw.w).toBeCloseTo(0.35, 5);
+    expect(nw.h).toBeCloseTo(0.25, 5);
+
+    // Enforces minimum width/height when dragging corner past opposite edge
+    const collapsed = computeCornerResizedRect(start, 'ne', -0.9, 0.9);
+    expect(collapsed.w).toBeGreaterThanOrEqual(0.08);
+    expect(collapsed.h).toBeGreaterThanOrEqual(0.032);
+
+    const moved = computeMovedRect(start, 0.9, -0.9);
+    expect(moved.x + moved.w).toBeLessThanOrEqual(0.996);
+    expect(moved.y).toBeGreaterThanOrEqual(0.005);
+
+    // Upgrades legacy v0.6.1 0.028x0.028 pin rect into a readable box
+    const upgraded = resolveVisualNoteRect({ x: 0.85, y: 0.92, w: 0.028, h: 0.028 });
+    expect(upgraded.w).toBeGreaterThanOrEqual(0.25);
+    expect(upgraded.x + upgraded.w).toBeLessThanOrEqual(0.995);
+    expect(upgraded.y + upgraded.h).toBeLessThanOrEqual(0.995);
   });
 
   it('simplifies collinear points while keeping sharp corners and pressure', () => {
@@ -197,5 +243,10 @@ describe('viewerInkUtils', () => {
       { text: 'Kahler', rect: { left: 165, top: 100, right: 196, bottom: 114 } },
     ]);
     expect(joined).toBe('compact Kahler manifold');
+
+    // Coarse span intersection catches a narrow 40px highlighter stroke inside a 450px full-line span
+    const fullLineSpan = { left: 60, top: 100, right: 510, bottom: 116 };
+    const singleWordStroke = [{ left: 210, top: 101, right: 250, bottom: 115 }];
+    expect(boxIntersectsAnyBox(fullLineSpan, singleWordStroke)).toBe(true);
   });
 });

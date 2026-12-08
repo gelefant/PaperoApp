@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { clampPaneWidth } from './layoutState.svelte';
-import { createCloneTab } from './viewerTabsState.svelte';
+import { createCloneTab, createViewerTabsState } from './viewerTabsState.svelte';
 import type { ViewerTab } from './types';
 
 describe('layoutState & viewerTabsState helpers', () => {
@@ -32,5 +32,27 @@ describe('layoutState & viewerTabsState helpers', () => {
     expect(clone.targetPage).toBe(19);
     expect(clone.explicitPageJump).toBe(true);
     expect(clone.highlightRects).toEqual([]);
+  });
+
+  it('closeFocusedTab closes the split pane tab when focused, otherwise the primary tab', () => {
+    const state = createViewerTabsState();
+    expect(state.closeFocusedTab()).toBe(false);
+
+    state.openInPrimary({ fileId: 10, title: 'Paper A', format: 'pdf' });
+    state.openInSplit({ fileId: 20, title: 'Paper B', format: 'djvu' });
+    expect(state.tabs).toHaveLength(2);
+    expect(state.focusedPane).toBe('split');
+
+    // Focused pane is split -> closes Paper B first
+    expect(state.closeFocusedTab()).toBe(true);
+    expect(state.tabs).toHaveLength(1);
+    expect(state.tabs[0].fileId).toBe(10);
+    expect(state.splitTabId).toBeNull();
+    expect(state.focusedPane).toBe('primary');
+
+    // Next closeFocusedTab closes Paper A
+    expect(state.closeFocusedTab()).toBe(true);
+    expect(state.tabs).toHaveLength(0);
+    expect(state.activeTabId).toBeNull();
   });
 });

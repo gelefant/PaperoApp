@@ -109,10 +109,23 @@ function ensureGlobalSelectionListeners(): void {
       }
 
       const range = selection.getRangeAt(0);
-      const modifyStart =
+      let modifyStart = false;
+      if (
         prevRange !== null &&
-        (range.compareBoundaryPoints(Range.END_TO_END, prevRange) === 0 ||
-          range.compareBoundaryPoints(Range.START_TO_END, prevRange) === 0);
+        prevRange.startContainer.isConnected &&
+        prevRange.endContainer.isConnected &&
+        prevRange.startContainer.ownerDocument === range.startContainer.ownerDocument
+      ) {
+        try {
+          modifyStart =
+            range.compareBoundaryPoints(Range.END_TO_END, prevRange) === 0 ||
+            range.compareBoundaryPoints(Range.START_TO_END, prevRange) === 0;
+        } catch {
+          prevRange = null;
+        }
+      } else {
+        prevRange = null;
+      }
 
       let anchor: Node | null = modifyStart ? range.startContainer : range.endContainer;
       if (anchor?.nodeType === Node.TEXT_NODE) {
@@ -185,6 +198,12 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
     layerEl.removeEventListener('mousedown', onMouseDown);
     layerEl.removeEventListener('copy', onCopy);
     activeLayers.delete(layerEl);
+    if (
+      prevRange &&
+      (layerEl.contains(prevRange.startContainer) || layerEl.contains(prevRange.endContainer))
+    ) {
+      prevRange = null;
+    }
     endDiv?.remove();
     maybeTeardownGlobalListeners();
   };

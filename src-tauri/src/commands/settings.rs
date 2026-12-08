@@ -230,7 +230,11 @@ pub async fn save_ui_settings(
             .as_str()
             .to_string();
         cfg.reranker_enabled = settings.reranker_enabled;
-        cfg.model_idle_unload_secs = settings.model_idle_unload_secs.clamp(30, 3600);
+        cfg.model_idle_unload_secs = if settings.model_idle_unload_secs == 0 {
+            0
+        } else {
+            settings.model_idle_unload_secs.clamp(30, 3600)
+        };
         cfg.hybrid_top_n = settings.hybrid_top_n.clamp(10, 200);
         cfg.rerank_top_m_light = settings.rerank_top_m_light.clamp(5, 100);
         cfg.rerank_top_m_quality = settings.rerank_top_m_quality.clamp(4, 60);
@@ -332,6 +336,7 @@ pub async fn save_ui_settings(
             Arc::new(WaterfallClients::from_config(&reloaded).map_err(|e| e.to_string())?);
 
         *st.clients.write().expect("clients poisoned") = clients;
+        st.djvu_cache.set_max_mb(reloaded.cache_limit_mb);
         *st.config.write().expect("config poisoned") = reloaded;
 
         if prev_profile != cfg.ml_profile {

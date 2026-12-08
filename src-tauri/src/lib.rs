@@ -5,6 +5,8 @@ mod state;
 use crate::protocol::handle_papero_doc_request;
 use crate::state::AppState;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use tauri::{Emitter, Manager};
 
 #[cfg(target_os = "windows")]
 fn show_windows_error_dialog(title: &str, body: &str) {
@@ -180,6 +182,102 @@ fn install_panic_logger() {
     }));
 }
 
+#[cfg(target_os = "macos")]
+fn build_macos_app_menu<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{
+        AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID,
+        WINDOW_SUBMENU_ID,
+    };
+
+    let pkg_info = app_handle.package_info();
+    let config = app_handle.config();
+    let about_metadata = AboutMetadata {
+        name: Some(pkg_info.name.clone()),
+        version: Some(pkg_info.version.to_string()),
+        copyright: config.bundle.copyright.clone(),
+        authors: config.bundle.publisher.clone().map(|p| vec![p]),
+        ..Default::default()
+    };
+
+    let close_tab_item = MenuItem::with_id(
+        app_handle,
+        "close_viewer_tab",
+        "Close Tab",
+        true,
+        Some("CmdOrCtrl+W"),
+    )?;
+
+    let app_submenu = Submenu::with_items(
+        app_handle,
+        pkg_info.name.clone(),
+        true,
+        &[
+            &PredefinedMenuItem::about(app_handle, None, Some(about_metadata))?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::services(app_handle, None)?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::hide(app_handle, None)?,
+            &PredefinedMenuItem::hide_others(app_handle, None)?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::quit(app_handle, None)?,
+        ],
+    )?;
+
+    // Intentionally omits `PredefinedMenuItem::close_window` (`Cmd+W`) so `Cmd+W` closes only
+    // the active PDF/DjVu viewer tab (or a detached viewer window) without ever closing Papero!
+    let file_submenu = Submenu::with_items(app_handle, "File", true, &[&close_tab_item])?;
+
+    let edit_submenu = Submenu::with_items(
+        app_handle,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app_handle, None)?,
+            &PredefinedMenuItem::redo(app_handle, None)?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::cut(app_handle, None)?,
+            &PredefinedMenuItem::copy(app_handle, None)?,
+            &PredefinedMenuItem::paste(app_handle, None)?,
+            &PredefinedMenuItem::select_all(app_handle, None)?,
+        ],
+    )?;
+
+    let view_submenu = Submenu::with_items(
+        app_handle,
+        "View",
+        true,
+        &[&PredefinedMenuItem::fullscreen(app_handle, None)?],
+    )?;
+
+    let window_submenu = Submenu::with_id_and_items(
+        app_handle,
+        WINDOW_SUBMENU_ID,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app_handle, None)?,
+            &PredefinedMenuItem::maximize(app_handle, None)?,
+        ],
+    )?;
+
+    let help_submenu =
+        Submenu::with_id_and_items(app_handle, HELP_SUBMENU_ID, "Help", true, &[])?;
+
+    Menu::with_items(
+        app_handle,
+        &[
+            &app_submenu,
+            &file_submenu,
+            &edit_submenu,
+            &view_submenu,
+            &window_submenu,
+            &help_submenu,
+        ],
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_panic_logger();
@@ -193,9 +291,28 @@ pub fn run() {
     let protocol_state = Arc::clone(&app_state);
     let reaper_state = Arc::clone(&app_state);
 
-    let result = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(app_state)
+        .manage(app_state);
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(build_macos_app_menu)
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "close_viewer_tab" {
+                let focused_detached = app
+                    .webview_windows()
+                    .into_iter()
+                    .find(|(label, win)| label != "main" && win.is_focused().unwrap_or(false));
+                if let Some((_, win)) = focused_detached {
+                    let _ = win.close();
+                } else {
+                    let _ = app.emit("papero://close-active-tab", ());
+                }
+            }
+        });
+
+    let result = builder
         .setup(move |app| {
             AppState::spawn_idle_reaper(Arc::clone(&reaper_state));
             AppState::spawn_auto_backup_loop(Arc::clone(&reaper_state));

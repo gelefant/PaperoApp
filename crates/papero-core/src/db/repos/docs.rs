@@ -292,7 +292,16 @@ fn replace_file_content_inner(
     let now = chrono::Utc::now().timestamp();
     let tx = conn.unchecked_transaction()?;
 
-    tx.execute("DELETE FROM file_pages WHERE file_id = ?1", params![file_id])?;
+    if ocr_status.is_some() {
+        // Partial OCR (e.g. `ocr_front_pages_only`) may only supply leading pages `1..=K`;
+        // upsert them so existing `file_pages` rows and dimensions for pages `K+1..=N` are preserved.
+        tx.execute(
+            "DELETE FROM file_pages WHERE file_id = ?1 AND page_ord > ?2",
+            params![file_id, page_count as i64],
+        )?;
+    } else {
+        tx.execute("DELETE FROM file_pages WHERE file_id = ?1", params![file_id])?;
+    }
     if preserve_alt_formulas {
         tx.execute(
             "DELETE FROM passages WHERE file_id = ?1 AND is_alt_formula = 0",
@@ -305,7 +314,12 @@ fn replace_file_content_inner(
     {
         let mut p_stmt = tx.prepare_cached(
             "INSERT INTO file_pages (file_id, page_ord, printed_label, width_pts, height_pts, text_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(file_id, page_ord) DO UPDATE SET
+               printed_label = COALESCE(excluded.printed_label, file_pages.printed_label),
+               width_pts = CASE WHEN excluded.width_pts > 0.0 THEN excluded.width_pts ELSE file_pages.width_pts END,
+               height_pts = CASE WHEN excluded.height_pts > 0.0 THEN excluded.height_pts ELSE file_pages.height_pts END,
+               text_source = excluded.text_source",
         )?;
         for pg in pages {
             p_stmt.execute(params![
@@ -651,11 +665,17 @@ pub fn list_documents_for_ui(conn: &Connection) -> Result<Vec<DocumentListItem>>
                 f.index_state, f.error_message, d.msc_primary, d.msc_primary_status,
                 f.has_text_layer, f.ocr_status, d.metadata_source, d.metadata_verified,
                 d.reading_status, d.is_starred, rs.last_opened_at, rs.last_page_ord
-         FROM files f
-         JOIN documents d ON d.id = f.document_id
+         FROM documents d
+         JOIN files f ON f.id = (
+             SELECT f2.id
+             FROM files f2
+             JOIN source_roots sr2 ON sr2.id = f2.root_id
+             WHERE f2.document_id = d.id AND sr2.is_enabled = 1
+             ORDER BY f2.is_available DESC, sr2.is_reachable DESC, f2.has_text_layer DESC, f2.id ASC
+             LIMIT 1
+         )
          JOIN source_roots sr ON sr.id = f.root_id
          LEFT JOIN file_reading_state rs ON rs.blake3_hash = f.blake3_hash
-         GROUP BY d.id
          ORDER BY d.updated_at DESC, d.id DESC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -894,7 +914,8 @@ pub fn hydrate_bm25_results_filtered(
          FROM passages p
          JOIN documents d ON d.id = p.document_id
          JOIN files f ON f.id = p.file_id
-         WHERE p.id IN ({placeholders}){cat_clause}"
+         JOIN source_roots sr ON sr.id = f.root_id
+         WHERE p.id IN ({placeholders}) AND sr.is_enabled = 1{cat_clause}"
     );
 
     let mut stmt = conn.prepare(&sql)?;

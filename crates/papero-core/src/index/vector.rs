@@ -202,8 +202,11 @@ impl VectorIndex {
         Ok(())
     }
 
-    /// Persists any buffered in-memory vector updates atomically to disk and restores OS-mmap view.
-    pub fn flush(&self) -> Result<()> {
+    /// Atomically persists any buffered in-memory vector updates to disk WITHOUT dropping
+    /// the writable HNSW graph back to an `mmap` view. Use during multi-batch background
+    /// embedding checkpoints to avoid `O(N^2)` graph reload overhead, then call [`Self::flush`]
+    /// when the batch finishes or pauses so idle RAM returns to `mmap` view.
+    pub fn checkpoint(&self) -> Result<()> {
         let mut guard = self
             .state
             .write()
@@ -211,8 +214,25 @@ impl VectorIndex {
         if !guard.dirty {
             return Ok(());
         }
-        self.save_and_remap_locked(&mut guard)?;
+        self.save_only_locked(&mut guard)?;
         guard.dirty = false;
+        Ok(())
+    }
+
+    /// Persists any buffered in-memory vector updates atomically to disk and restores OS-mmap view
+    /// so idle writable HNSW memory returns to the OS.
+    pub fn flush(&self) -> Result<()> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Config("vector index lock poisoned".into()))?;
+        if guard.dirty {
+            self.save_only_locked(&mut guard)?;
+            guard.dirty = false;
+        }
+        if !guard.is_view && self.path.exists() {
+            self.remap_view_locked(&mut guard)?;
+        }
         Ok(())
     }
 
@@ -334,7 +354,7 @@ impl VectorIndex {
         Ok(())
     }
 
-    fn save_and_remap_locked(&self, guard: &mut VectorState) -> Result<()> {
+    fn save_only_locked(&self, guard: &mut VectorState) -> Result<()> {
         let tmp_path = self.path.with_extension("usearch.tmp");
         let tmp_str = path_to_str(&tmp_path)?;
         guard
@@ -360,7 +380,10 @@ impl VectorIndex {
         if let Some(e) = rename_err {
             return Err(CoreError::Io(e));
         }
+        Ok(())
+    }
 
+    fn remap_view_locked(&self, guard: &mut VectorState) -> Result<()> {
         let mapped = Index::new(&index_options(self.dimensions))
             .map_err(|e| CoreError::Config(format!("failed opening usearch mmap view: {e}")))?;
         let path_str = path_to_str(&self.path)?;
@@ -371,6 +394,11 @@ impl VectorIndex {
         guard.is_view = true;
         Ok(())
     }
+
+    fn save_and_remap_locked(&self, guard: &mut VectorState) -> Result<()> {
+        self.save_only_locked(guard)?;
+        self.remap_view_locked(guard)
+    }
 }
 
 fn index_options(dimensions: usize) -> IndexOptions {
@@ -379,7 +407,7 @@ fn index_options(dimensions: usize) -> IndexOptions {
         metric: MetricKind::Cos,
         quantization: ScalarKind::F16,
         connectivity: 16,
-        expansion_add: 128,
+        expansion_add: 64,
         expansion_search: 64,
         multi: false,
     }
