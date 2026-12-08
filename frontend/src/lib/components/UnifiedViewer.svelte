@@ -67,7 +67,12 @@
     viewportRectToCanonicalRect,
     viewportToCanonicalPoint,
   } from '../viewerInkUtils';
-  import { attachSelectableTextLayer } from '../textLayerSelection';
+  import {
+    attachSelectableTextLayer,
+    fitDjvuTextLayerSpans,
+    mergeCollinearClientRects,
+    onTextSelectionDragEnd,
+  } from '../textLayerSelection';
   import MathMarkdown from './MathMarkdown.svelte';
   import ViewerAnnotationsPane from './ViewerAnnotationsPane.svelte';
   import ViewerAskPanel from './ViewerAskPanel.svelte';
@@ -347,10 +352,36 @@
     };
   }
 
-  function djvuTextLayerAction(node: HTMLDivElement) {
+  interface DjvuTextLayerParams {
+    spanCount: number;
+    width: number;
+    height: number;
+  }
+
+  function djvuTextLayerAction(node: HTMLDivElement, initial: DjvuTextLayerParams) {
+    let rafId: number | null = null;
+    const scheduleFit = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        fitDjvuTextLayerSpans(node);
+      });
+    };
     const detach = attachSelectableTextLayer(node);
+    if (initial.spanCount > 0) {
+      scheduleFit();
+    }
     return {
+      update(next: DjvuTextLayerParams) {
+        if (next.spanCount > 0 && next.width > 0 && next.height > 0) {
+          scheduleFit();
+        }
+      },
       destroy() {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         detach();
       },
     };
@@ -1295,11 +1326,17 @@
       return;
     }
     const range = sel.getRangeAt(0);
-    const anchorEl =
+    const commonEl =
       range.commonAncestorContainer instanceof HTMLElement
         ? range.commonAncestorContainer
         : range.commonAncestorContainer.parentElement;
-    const slotEl = anchorEl?.closest<HTMLElement>('.page-slot');
+    const startEl =
+      range.startContainer instanceof HTMLElement
+        ? range.startContainer
+        : range.startContainer.parentElement;
+    const slotEl =
+      commonEl?.closest<HTMLElement>('.page-slot') ??
+      startEl?.closest<HTMLElement>('.page-slot');
     if (!slotEl || !scrollEl.contains(slotEl)) {
       selectionPopover = null;
       return;
@@ -1310,9 +1347,32 @@
     const slotRect = slotEl.getBoundingClientRect();
     if (slotRect.width <= 0 || slotRect.height <= 0) return;
 
-    const clientRects = Array.from(range.getClientRects()).filter(
-      (r) => r.width > 1 && r.height > 1
-    );
+    const rawRects = Array.from(range.getClientRects())
+      .filter(
+        (r) =>
+          r.width > 1 &&
+          r.height > 1 &&
+          !(r.width > slotRect.width * 0.95 && r.height > slotRect.height * 0.55) &&
+          r.bottom > slotRect.top + 1 &&
+          r.top < slotRect.bottom - 1 &&
+          r.right > slotRect.left + 1 &&
+          r.left < slotRect.right - 1
+      )
+      .map((r) => {
+        const left = Math.max(slotRect.left, r.left);
+        const top = Math.max(slotRect.top, r.top);
+        const right = Math.min(slotRect.right, r.right);
+        const bottom = Math.min(slotRect.bottom, r.bottom);
+        return {
+          left,
+          top,
+          right,
+          bottom,
+          width: right - left,
+          height: bottom - top,
+        };
+      });
+    const clientRects = mergeCollinearClientRects(rawRects, rotationDeg);
     if (clientRects.length === 0) return;
 
     const rects: NormalizedRect[] = clientRects.map((r) => {
@@ -1327,7 +1387,9 @@
 
     const firstRect = clientRects[0];
     const shellRect = shellEl?.getBoundingClientRect();
-    const x = shellRect ? Math.max(12, Math.min(shellRect.width - 230, firstRect.left - shellRect.left)) : 24;
+    const x = shellRect
+      ? Math.max(12, Math.min(shellRect.width - 230, firstRect.left - shellRect.left))
+      : 24;
     const y = shellRect ? Math.max(46, firstRect.top - shellRect.top - 42) : 64;
 
     selectionPopover = {
@@ -3092,6 +3154,17 @@
       });
       resizeObserver.observe(scrollEl);
     }
+    const detachDragEnd = onTextSelectionDragEnd(() => {
+      if (!scrollEl || destroyed) return;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+      const startNode = sel.getRangeAt(0).startContainer;
+      const startEl =
+        startNode instanceof HTMLElement ? startNode : startNode.parentElement;
+      if (startEl && scrollEl.contains(startEl)) {
+        handleViewportMouseUp();
+      }
+    });
     void listen<{ file_id: number | null; blake3_hash: string; annotation_id: number }>(
       'papero://annotation-updated',
       (ev) => {
@@ -3108,6 +3181,9 @@
         else unlistenAnnotationUpdated = unlisten;
       })
       .catch(() => {});
+    return () => {
+      detachDragEnd();
+    };
   });
 
   onDestroy(() => {
@@ -4017,7 +4093,14 @@
                   {:else}
                     <div class="page-placeholder">Rendering DjVu p. {slot.pageOrd}…</div>
                   {/if}
-                  <div class="djvu-text-layer" use:djvuTextLayerAction>
+                  <div
+                    class="djvu-text-layer"
+                    use:djvuTextLayerAction={{
+                      spanCount: (djvuSpansCache[slot.pageOrd] ?? []).length,
+                      width: slot.width,
+                      height: slot.height,
+                    }}
+                  >
                     {#each djvuSpansCache[slot.pageOrd] ?? [] as sp}
                       <span
                         class="djvu-text-span"
@@ -4875,6 +4958,9 @@
   .linkLayer :global(.pdf-link-hotspot:hover) {
     background: rgba(59, 130, 246, 0.16);
     outline: 1px solid rgba(59, 130, 246, 0.45);
+  }
+  .scroll-viewport:global(.selecting-text) .linkLayer :global(.pdf-link-hotspot) {
+    pointer-events: none;
   }
   .djvu-rot-wrap {
     position: relative;

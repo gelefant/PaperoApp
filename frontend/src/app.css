@@ -121,6 +121,27 @@ select {
   user-select: text;
 }
 
+.textLayer[data-main-rotation='90'] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.textLayer[data-main-rotation='180'] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.textLayer[data-main-rotation='270'] {
+  transform: rotate(270deg) translateX(-100%);
+}
+
+.hiddenCanvasElement {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  display: none;
+}
+
 .textLayer span,
 .textLayer br {
   color: transparent;
@@ -132,9 +153,20 @@ select {
   user-select: text;
 }
 
+.textLayer > :not(.markedContent):not(.endOfContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+}
+
 .textLayer span.markedContent {
   top: 0;
   height: 0;
+}
+
+.textLayer span[role='img'] {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
 }
 
 .textLayer .endOfContent,
@@ -157,7 +189,15 @@ select {
 .textLayer ::selection,
 .djvu-text-layer::selection,
 .djvu-text-layer ::selection {
-  background: rgba(37, 99, 235, 0.36);
+  background: rgba(37, 99, 235, 0.34);
+  color: transparent;
+}
+
+.mode-night .textLayer::selection,
+.mode-night .textLayer ::selection,
+.mode-night .djvu-text-layer::selection,
+.mode-night .djvu-text-layer ::selection {
+  background: rgba(96, 165, 250, 0.42);
   color: transparent;
 }
 
@@ -177,11 +217,12 @@ select {
 
 .djvu-text-span {
   position: absolute;
+  z-index: 1;
   color: transparent;
-  white-space: nowrap;
+  white-space: pre;
   cursor: text;
   line-height: 1;
-  overflow: hidden;
+  transform-origin: 0% 0%;
   -webkit-user-select: text;
   user-select: text;
 }
