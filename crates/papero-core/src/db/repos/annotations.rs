@@ -442,6 +442,18 @@ pub fn lookup_file_id_for_hash(conn: &Connection, blake3_hash: &str) -> Result<O
     .map_err(Into::into)
 }
 
+pub fn lookup_file_has_text_layer(conn: &Connection, file_id: i64) -> bool {
+    conn.query_row(
+        "SELECT has_text_layer FROM files WHERE id = ?1",
+        params![file_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|v| v != 0)
+}
+
 pub fn lookup_page_aspect_for_file(conn: &Connection, file_id: i64, page_ord: u32) -> f32 {
     conn.query_row(
         "SELECT width_pts, height_pts FROM file_pages WHERE file_id = ?1 AND page_ord = ?2",
@@ -647,23 +659,31 @@ pub fn list_all_ink_annotations(
     conn: &Connection,
     only_empty_transcript: bool,
 ) -> Result<Vec<FileAnnotation>> {
-    let sql = if only_empty_transcript {
+    let mut stmt = conn.prepare(
         "SELECT id, blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown,
                 created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text, style_json
          FROM file_annotations
-         WHERE kind = 'ink' AND TRIM(ink_transcript) = ''
-         ORDER BY updated_at DESC, id DESC"
-    } else {
-        "SELECT id, blake3_hash, page_ord, kind, color, rects_json, quoted_text, note_markdown,
-                created_at, updated_at, image_data_url, strokes_json, ink_transcript, context_text, style_json
-         FROM file_annotations
-         WHERE kind = 'ink'
-         ORDER BY updated_at DESC, id DESC"
-    };
-    let mut stmt = conn.prepare(sql)?;
+         WHERE kind IN ('ink', 'snip')
+         ORDER BY updated_at DESC, id DESC",
+    )?;
     let rows = stmt.query_map([], row_to_annotation)?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
+    let all = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    if !only_empty_transcript {
+        return Ok(all);
+    }
+    Ok(all
+        .into_iter()
+        .filter(|a| {
+            if a.kind == "snip" {
+                return a.quoted_text.trim().is_empty();
+            }
+            let needs_pen = crate::extract::ink_ocr::has_pen_strokes(&a.strokes)
+                && a.ink_transcript.trim().is_empty();
+            let needs_hi = crate::extract::ink_ocr::has_highlighter_strokes(&a.strokes)
+                && a.quoted_text.trim().is_empty();
+            needs_pen || needs_hi
+        })
+        .collect())
 }
 
 pub fn create_annotation_for_file(
@@ -932,9 +952,25 @@ pub fn set_annotation_ink_transcript(
     id: i64,
     transcript: &str,
 ) -> Result<Option<FileAnnotation>> {
+    set_annotation_ink_transcript_checked(conn, id, transcript, None)
+}
+
+/// Optimistic variant of [`set_annotation_ink_transcript`]: skips the write when
+/// `expected_updated_at` is supplied and the user has modified the annotation in the interim.
+pub fn set_annotation_ink_transcript_checked(
+    conn: &Connection,
+    id: i64,
+    transcript: &str,
+    expected_updated_at: Option<i64>,
+) -> Result<Option<FileAnnotation>> {
     let Some(existing) = get_annotation_by_id(conn, id)? else {
         return Ok(None);
     };
+    if let Some(expected_ts) = expected_updated_at {
+        if existing.updated_at != expected_ts && !existing.ink_transcript.trim().is_empty() {
+            return Ok(None);
+        }
+    }
     let cleaned = transcript.trim().to_string();
     if cleaned == existing.ink_transcript {
         return Ok(Some(existing));
@@ -950,6 +986,56 @@ pub fn set_annotation_ink_transcript(
     conn.execute(
         "UPDATE file_annotations
          SET ink_transcript = ?1, search_norm = ?2,
+             embed_light_blob = NULL, embed_quality_blob = NULL,
+             updated_at = ?3
+         WHERE id = ?4",
+        params![cleaned, search_norm, now, id],
+    )?;
+    get_annotation_by_id(conn, id)
+}
+
+/// Updates only the extracted `quoted_text` for a scanned highlight/snip annotation
+/// (background page-region OCR job), rebuilding `search_norm` and invalidating cached
+/// embeddings so the highlighted passage becomes immediately searchable.
+pub fn set_annotation_quoted_text(
+    conn: &Connection,
+    id: i64,
+    quoted_text: &str,
+) -> Result<Option<FileAnnotation>> {
+    set_annotation_quoted_text_checked(conn, id, quoted_text, None)
+}
+
+/// Optimistic variant of [`set_annotation_quoted_text`]: skips overwriting a manually edited
+/// quote if the annotation changed while background region OCR was running.
+pub fn set_annotation_quoted_text_checked(
+    conn: &Connection,
+    id: i64,
+    quoted_text: &str,
+    expected_updated_at: Option<i64>,
+) -> Result<Option<FileAnnotation>> {
+    let Some(existing) = get_annotation_by_id(conn, id)? else {
+        return Ok(None);
+    };
+    if let Some(expected_ts) = expected_updated_at {
+        if existing.updated_at != expected_ts && !existing.quoted_text.trim().is_empty() {
+            return Ok(None);
+        }
+    }
+    let cleaned = quoted_text.trim().to_string();
+    if cleaned == existing.quoted_text {
+        return Ok(Some(existing));
+    }
+    let search_norm = build_search_norm(
+        &existing.kind,
+        &cleaned,
+        &existing.note_markdown,
+        &existing.ink_transcript,
+        &existing.context_text,
+    );
+    let now = chrono::Utc::now().timestamp();
+    conn.execute(
+        "UPDATE file_annotations
+         SET quoted_text = ?1, search_norm = ?2,
              embed_light_blob = NULL, embed_quality_blob = NULL,
              updated_at = ?3
          WHERE id = ?4",
@@ -2126,5 +2212,60 @@ mod tests {
             .unwrap();
         assert_eq!(rs, "reading");
         assert_eq!(star, 1);
+    }
+
+    #[test]
+    fn scanned_highlighter_quoted_text_updates_search_index_and_empty_ocr_filter() {
+        let (db, _doc_id, file_id) = setup_db_with_file();
+        let w = db.writer();
+
+        let ann = create_annotation_for_file(
+            &w,
+            file_id,
+            &NewFileAnnotation {
+                page_ord: 10,
+                kind: "ink".into(),
+                color: "yellow".into(),
+                rects: vec![NormalizedRect {
+                    x: 0.48,
+                    y: 0.26,
+                    w: 0.43,
+                    h: 0.07,
+                }],
+                strokes: vec![InkStroke {
+                    id: "hi1".into(),
+                    tool: "highlighter".into(),
+                    color: "yellow".into(),
+                    width_norm: 0.023,
+                    points: vec![[0.50, 0.28, 0.55], [0.89, 0.28, 0.55]],
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ann.quoted_text.is_empty());
+
+        // Before region OCR, `only_empty = true` lists this highlighter annotation
+        let pending_before = list_all_ink_annotations(&w, true).unwrap();
+        assert_eq!(pending_before.len(), 1);
+        assert_eq!(pending_before[0].id, ann.id);
+
+        // Region OCR populates `quoted_text` and makes the note searchable
+        let updated = set_annotation_quoted_text(
+            &w,
+            ann.id,
+            "A modified Chebyshev pseudospectral method achieves O(N^-1) time step",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(updated.quoted_text.contains("Chebyshev pseudospectral"));
+
+        // After region OCR, `only_empty = true` no longer redundantly re-queues it
+        let pending_after = list_all_ink_annotations(&w, true).unwrap();
+        assert!(pending_after.is_empty());
+
+        let hits = search_annotations(&w, "Chebyshev pseudospectral", None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].annotation.id, ann.id);
     }
 }

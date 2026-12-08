@@ -449,9 +449,30 @@
           })
           .catch(() => {});
       });
-    } else if (initialTab) {
+    } else {
+      const nextBackupPath = settings.backup_path;
+      const nextBackupAt = settings.last_backup_at;
+      const nextBackupBytes = settings.last_backup_bytes;
+      const nextFirstRun = settings.first_run_completed;
       untrack(() => {
-        activeTab = initialTab;
+        if (initialTab) {
+          activeTab = initialTab;
+        }
+        // Keep server-managed backup & onboarding metadata synced so saving settings never clobbers a fresh backup
+        if (
+          draft.backup_path !== nextBackupPath ||
+          draft.last_backup_at !== nextBackupAt ||
+          draft.last_backup_bytes !== nextBackupBytes ||
+          draft.first_run_completed !== nextFirstRun
+        ) {
+          draft = {
+            ...draft,
+            backup_path: nextBackupPath,
+            last_backup_at: nextBackupAt,
+            last_backup_bytes: nextBackupBytes,
+            first_run_completed: nextFirstRun,
+          };
+        }
       });
     }
   });
@@ -650,6 +671,10 @@
       const sanitized = sanitizeUiSettings(
         {
           ...draft,
+          backup_path: settings.backup_path,
+          last_backup_at: settings.last_backup_at,
+          last_backup_bytes: settings.last_backup_bytes,
+          first_run_completed: settings.first_run_completed,
           polite_email: emailInput.trim() || null,
         },
         settings

@@ -58,7 +58,7 @@ pub fn to_posix_rel_path(root_path: &Path, full_path: &Path) -> Result<String> {
 pub fn resolve_rel_path(root_path: &Path, rel_path: &str) -> Result<PathBuf> {
     let mut full = root_path.to_path_buf();
     for seg in rel_path.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') || seg.contains(':') {
             return Err(CoreError::InvalidPath(
                 PathBuf::from(rel_path),
                 "invalid relative path segment".into(),

@@ -3345,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "papero-app"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "http",
  "papero-core",
@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "papero-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "blake3",
  "chrono",
@@ -3375,7 +3375,6 @@ dependencies = [
  "objc2-foundation",
  "ort",
  "pdfium-render",
- "percent-encoding",
  "png",
  "quick-xml",
  "rayon",
@@ -3407,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "papero-eval"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "clap",
  "papero-core",

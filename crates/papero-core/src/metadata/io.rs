@@ -347,6 +347,8 @@ pub fn write_bibtex_file_atomically(
 }
 
 fn canonicalize_best_effort(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -354,11 +356,27 @@ fn canonicalize_best_effort(path: &Path) -> std::path::PathBuf {
     } else {
         path.to_path_buf()
     };
-    if let Ok(canon) = std::fs::canonicalize(&abs) {
+
+    // Lexically normalize `.` and `..` first so non-existent intermediate segments like
+    // `/outside/newdir/../../source_root/file` cannot bypass read-only source-root prefix checks.
+    let mut normalized = std::path::PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
         return canon;
     }
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = abs.as_path();
+    let mut cur = normalized.as_path();
     while let Some(parent) = cur.parent() {
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
@@ -372,7 +390,7 @@ fn canonicalize_best_effort(path: &Path) -> std::path::PathBuf {
         }
         cur = parent;
     }
-    abs
+    normalized
 }
 
 #[cfg(any(target_os = "windows", test))]

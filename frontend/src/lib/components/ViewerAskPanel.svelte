@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { api } from '../api';
   import { tr, type Lang } from '../i18n';
   import type {
@@ -43,6 +44,16 @@
   let errorMsg = $state('');
   let pendingConsent = $state<LlmPromptPreview | null>(null);
   let lastPreview = $state<LlmPromptPreview | null>(null);
+  let activeDeltaRaf: number | null = null;
+  let componentDestroyed = false;
+
+  onDestroy(() => {
+    componentDestroyed = true;
+    if (activeDeltaRaf !== null) {
+      cancelAnimationFrame(activeDeltaRaf);
+      activeDeltaRaf = null;
+    }
+  });
 
   $effect(() => {
     scope = initialScope === 'selection' && !selectionText.trim() ? 'page' : initialScope;
@@ -55,9 +66,9 @@
     answer = null;
     errorMsg = '';
     let pendingDelta = '';
-    let deltaRaf: number | null = null;
     const flushDelta = () => {
-      deltaRaf = null;
+      activeDeltaRaf = null;
+      if (componentDestroyed) return;
       if (pendingDelta) {
         streamText += pendingDelta;
         pendingDelta = '';
@@ -74,31 +85,36 @@
           question: activeQuestion,
         },
         (ev) => {
+          if (componentDestroyed) return;
           if (ev.event === 'delta') {
             pendingDelta += ev.text;
-            if (deltaRaf === null) {
-              deltaRaf = requestAnimationFrame(flushDelta);
+            if (activeDeltaRaf === null) {
+              activeDeltaRaf = requestAnimationFrame(flushDelta);
             }
           } else if (ev.event === 'done') {
-            if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+            if (activeDeltaRaf !== null) cancelAnimationFrame(activeDeltaRaf);
             flushDelta();
             answer = ev.result;
           } else if (ev.event === 'error') {
-            if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+            if (activeDeltaRaf !== null) cancelAnimationFrame(activeDeltaRaf);
             flushDelta();
             errorMsg = ev.message;
           }
         }
       );
-      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+      if (componentDestroyed) return;
+      if (activeDeltaRaf !== null) cancelAnimationFrame(activeDeltaRaf);
       flushDelta();
       answer = res;
       if (!streamText) streamText = res.answer_markdown;
     } catch (e) {
-      errorMsg = String(e);
+      if (!componentDestroyed) errorMsg = String(e);
     } finally {
-      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
-      streaming = false;
+      if (activeDeltaRaf !== null) {
+        cancelAnimationFrame(activeDeltaRaf);
+        activeDeltaRaf = null;
+      }
+      if (!componentDestroyed) streaming = false;
     }
   }
 

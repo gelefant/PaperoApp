@@ -487,7 +487,7 @@ pub fn resolve_external_tool(explicit: Option<&str>, tool_name: &str) -> String 
 
     #[cfg(target_os = "macos")]
     {
-        for prefix in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        for prefix in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
             let candidate = Path::new(prefix).join(&bin_name);
             if candidate.is_file() {
                 return candidate.to_string_lossy().into_owned();
@@ -495,10 +495,32 @@ pub fn resolve_external_tool(explicit: Option<&str>, tool_name: &str) -> String 
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        if bin_name.eq_ignore_ascii_case("tesseract.exe") {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Some(root) = std::env::var_os(env_key) {
+                    dirs.push(PathBuf::from(root).join("Tesseract-OCR"));
+                }
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                dirs.push(PathBuf::from(local).join("Programs").join("Tesseract-OCR"));
+            }
+            for dir in dirs {
+                let candidate = dir.join(&bin_name);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+
     tool_name.to_string()
 }
 
-/// Configures a background CLI `Command` so it does not flash a transient console window on Windows.
+/// Configures a background CLI `Command` so it does not flash a transient console window on Windows
+/// and strips Linux AppImage library overrides when launching host system tools (e.g. `tesseract`).
 pub fn configure_background_command(
     cmd: &mut std::process::Command,
 ) -> &mut std::process::Command {
@@ -507,6 +529,14 @@ pub fn configure_background_command(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("APPIMAGE").is_some() {
+            cmd.env_remove("LD_LIBRARY_PATH")
+                .env_remove("GIO_MODULE_DIR")
+                .env_remove("GTK_PATH");
+        }
     }
     cmd
 }

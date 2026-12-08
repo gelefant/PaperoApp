@@ -38,6 +38,20 @@ pub fn system_ink_ocr_status() -> SystemInkOcrStatus {
     }
 }
 
+/// Returns true if the stroke list contains at least one non-empty handwriting `pen` stroke.
+pub fn has_pen_strokes(strokes: &[InkStroke]) -> bool {
+    strokes
+        .iter()
+        .any(|s| s.tool.eq_ignore_ascii_case("pen") && !s.points.is_empty())
+}
+
+/// Returns true if the stroke list contains at least one non-empty `highlighter` stroke.
+pub fn has_highlighter_strokes(strokes: &[InkStroke]) -> bool {
+    strokes
+        .iter()
+        .any(|s| s.tool.eq_ignore_ascii_case("highlighter") && !s.points.is_empty())
+}
+
 /// Filters strokes suitable for handwriting OCR.
 /// When pen strokes exist, freehand highlighter bands are ignored so they do not obscure text.
 fn select_ocr_strokes(strokes: &[InkStroke]) -> Vec<&InkStroke> {
@@ -397,6 +411,54 @@ pub fn transcribe_ink_with_custom_command(
     Ok(clean_ocr_transcript(&stdout))
 }
 
+/// Runs the host OS's built-in bitmap OCR directly on an `RGBA8` image crop
+/// (Apple Vision `VNRecognizeTextRequest` on macOS, `Windows.Media.Ocr` on Windows;
+/// graceful empty no-op on Linux where Tesseract handles bitmap OCR).
+pub fn recognize_rgba_image_native(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    preferred_lang: &str,
+) -> Result<String> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || expected == 0 || rgba.len() < expected {
+        return Ok(String::new());
+    }
+    let slice = &rgba[..expected];
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(Cursor::new(&mut png_bytes), width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| CoreError::Extract(format!("native OCR PNG header error: {e}")))?;
+            writer
+                .write_image_data(slice)
+                .map_err(|e| CoreError::Extract(format!("native OCR PNG write error: {e}")))?;
+        }
+        macos_vision_recognize_png(&png_bytes, preferred_lang)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = preferred_lang;
+        Ok(windows_recognize_rgba(width, height, slice))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (slice, preferred_lang);
+        Ok(String::new())
+    }
+}
+
 /// Transcribes handwritten ink strokes using the host OS's built-in handwriting recognizer
 /// (Apple Vision on macOS, Windows Ink / Media OCR on Windows; graceful empty no-op on Linux).
 ///
@@ -544,32 +606,55 @@ fn macos_vision_recognize_png(png_bytes: &[u8], preferred_lang: &str) -> Result<
                 }
             }
 
-            // Sort top-to-bottom, grouping observations on the same visual line left-to-right
-            items.sort_by(|a, b| {
-                let line_tol = (a.2.min(b.2) * 0.6).max(0.02);
-                if (a.0 - b.0).abs() <= line_tol {
-                    a.1.total_cmp(&b.1)
+            // Total-order two-pass visual line clustering (avoids non-transitive sort_by panics)
+            items.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let mut ordered: Vec<String> = Vec::with_capacity(items.len());
+            let mut line_buf: Vec<(f64, f64, f64, String)> = Vec::new();
+            let mut anchor_y = 0.0_f64;
+            let mut anchor_h = 0.0_f64;
+            for item in items {
+                if line_buf.is_empty() {
+                    anchor_y = item.0;
+                    anchor_h = item.2;
+                    line_buf.push(item);
                 } else {
-                    a.0.total_cmp(&b.0)
+                    let line_tol = (anchor_h.min(item.2) * 0.6).max(0.02);
+                    if (item.0 - anchor_y).abs() <= line_tol {
+                        line_buf.push(item);
+                    } else {
+                        line_buf.sort_by(|a, b| a.1.total_cmp(&b.1));
+                        ordered.extend(line_buf.drain(..).map(|(_, _, _, t)| t));
+                        anchor_y = item.0;
+                        anchor_h = item.2;
+                        line_buf.push(item);
+                    }
                 }
-            });
+            }
+            if !line_buf.is_empty() {
+                line_buf.sort_by(|a, b| a.1.total_cmp(&b.1));
+                ordered.extend(line_buf.drain(..).map(|(_, _, _, t)| t));
+            }
 
-            let joined = items
-                .into_iter()
-                .map(|(_, _, _, t)| t)
-                .collect::<Vec<_>>()
-                .join(" ");
+            let joined = ordered.join(" ");
             Ok(clean_ocr_transcript(&joined))
         }
     })
 }
 
 #[cfg(target_os = "windows")]
-struct WinInkJob {
-    strokes: Vec<InkStroke>,
-    page_aspect: f32,
-    preferred_lang: String,
-    reply_tx: std::sync::mpsc::SyncSender<String>,
+enum WinInkJob {
+    RecognizeStrokes {
+        strokes: Vec<InkStroke>,
+        page_aspect: f32,
+        preferred_lang: String,
+        reply_tx: std::sync::mpsc::SyncSender<String>,
+    },
+    RecognizeRgba {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        reply_tx: std::sync::mpsc::SyncSender<String>,
+    },
 }
 
 #[cfg(target_os = "windows")]
@@ -600,12 +685,41 @@ fn windows_ink_worker_sender() -> Option<&'static WinInkSender> {
                 let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
 
                 while let Ok(job) = rx.recv() {
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let refs: Vec<&InkStroke> = job.strokes.iter().collect();
-                        windows_recognize_ink_on_worker(&refs, job.page_aspect, &job.preferred_lang)
-                    }))
-                    .unwrap_or_default();
-                    let _ = job.reply_tx.send(outcome);
+                    match job {
+                        WinInkJob::RecognizeStrokes {
+                            strokes,
+                            page_aspect,
+                            preferred_lang,
+                            reply_tx,
+                        } => {
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let refs: Vec<&InkStroke> = strokes.iter().collect();
+                                    windows_recognize_ink_on_worker(
+                                        &refs,
+                                        page_aspect,
+                                        &preferred_lang,
+                                    )
+                                }))
+                                .unwrap_or_default();
+                            let _ = reply_tx.send(outcome);
+                        }
+                        WinInkJob::RecognizeRgba {
+                            width,
+                            height,
+                            rgba,
+                            reply_tx,
+                        } => {
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    windows_media_ocr_rgba_buffer(width, height, &rgba)
+                                        .map(|t| clean_ocr_transcript(&t))
+                                        .unwrap_or_default()
+                                }))
+                                .unwrap_or_default();
+                            let _ = reply_tx.send(outcome);
+                        }
+                    }
                 }
             })
             .map(|_| Mutex::new(tx))
@@ -624,10 +738,32 @@ fn windows_recognize_ink(strokes: &[&InkStroke], page_aspect: f32, preferred_lan
         return String::new();
     };
     let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<String>(1);
-    let job = WinInkJob {
+    let job = WinInkJob::RecognizeStrokes {
         strokes: strokes.iter().copied().cloned().collect(),
         page_aspect,
         preferred_lang: preferred_lang.to_string(),
+        reply_tx,
+    };
+    let sent = {
+        let tx = sender_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        tx.send(job).is_ok()
+    };
+    if !sent {
+        return String::new();
+    }
+    reply_rx.recv().unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_recognize_rgba(width: u32, height: u32, rgba: &[u8]) -> String {
+    let Some(sender_mutex) = windows_ink_worker_sender() else {
+        return String::new();
+    };
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let job = WinInkJob::RecognizeRgba {
+        width,
+        height,
+        rgba: rgba.to_vec(),
         reply_tx,
     };
     let sent = {
@@ -811,23 +947,69 @@ fn windows_media_ocr_fallback(
     strokes: &[&InkStroke],
     page_aspect: f32,
 ) -> windows::core::Result<String> {
+    let Some(img) = rasterize_strokes_to_rgba(strokes, page_aspect) else {
+        return Ok(String::new());
+    };
+    windows_media_ocr_rgba_buffer(img.width, img.height, &img.rgba)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_media_ocr_rgba_buffer(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> windows::core::Result<String> {
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
 
-    let Some(img) = rasterize_strokes_to_rgba(strokes, page_aspect) else {
+    if width == 0 || height == 0 {
         return Ok(String::new());
-    };
+    }
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).clamp(512, 2600);
+
+    // Downscale wide/upscaled crops to respect `OcrEngine::MaxImageDimension` (2600 px)
+    let (eff_w, eff_h, bgra) = if width > max_dim || height > max_dim {
+        let scale = (max_dim as f32 / width as f32).min(max_dim as f32 / height as f32);
+        let dst_w = ((width as f32 * scale).floor() as u32).clamp(1, max_dim);
+        let dst_h = ((height as f32 * scale).floor() as u32).clamp(1, max_dim);
+        let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
+        for dy in 0..dst_h {
+            let sy = (((dy as u64) * (height as u64)) / (dst_h as u64)).min((height - 1) as u64)
+                as usize;
+            let row_off = sy * (width as usize);
+            for dx in 0..dst_w {
+                let sx = (((dx as u64) * (width as u64)) / (dst_w as u64)).min((width - 1) as u64)
+                    as usize;
+                let idx = (row_off + sx) * 4;
+                out.push(rgba[idx + 2]);
+                out.push(rgba[idx + 1]);
+                out.push(rgba[idx]);
+                out.push(rgba[idx + 3]);
+            }
+        }
+        (dst_w, dst_h, out)
+    } else {
+        // Convert RGBA8 -> BGRA8 so colored page scans retain accurate channels
+        let mut out = Vec::with_capacity(rgba.len());
+        for px in rgba.as_chunks::<4>().0 {
+            out.push(px[2]);
+            out.push(px[1]);
+            out.push(px[0]);
+            out.push(px[3]);
+        }
+        (width, height, out)
+    };
+
     let writer = DataWriter::new()?;
-    // Convert RGBA -> BGRA (for grayscale black-on-white pixels R==G==B, so buffer is already valid BGRA8)
-    writer.WriteBytes(&img.rgba)?;
+    writer.WriteBytes(&bgra)?;
     let buf = writer.DetachBuffer()?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buf,
         BitmapPixelFormat::Bgra8,
-        img.width as i32,
-        img.height as i32,
+        eff_w as i32,
+        eff_h as i32,
     )?;
     let result = engine.RecognizeAsync(&bitmap)?.join()?;
     Ok(result.Text()?.to_string_lossy())

@@ -84,11 +84,12 @@ impl<T> LazyModelSlot<T> {
     }
 
     /// Unloads only if the model has been idle for at least `idle_timeout`.
+    /// Uses `try_lock()` so callers (such as the Tokio idle reaper) never block on active inference.
     pub fn evict_if_idle(&self, idle_timeout: Duration) -> bool {
         if idle_timeout.is_zero() {
             return false;
         }
-        let evicted = if let Ok(mut guard) = self.inner.lock() {
+        let evicted = if let Ok(mut guard) = self.inner.try_lock() {
             if let Some(entry) = guard.as_ref() {
                 if entry.last_used.elapsed() >= idle_timeout {
                     *guard = None;

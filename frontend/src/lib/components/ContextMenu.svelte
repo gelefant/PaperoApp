@@ -66,7 +66,7 @@
   >
     <div
       class="menu"
-      style="left: {Math.min(target.x, window.innerWidth - 270)}px; top: {Math.min(target.y, window.innerHeight - 360)}px;"
+      style="left: {Math.max(8, Math.min(target.x, window.innerWidth - 270))}px; top: {Math.max(8, Math.min(target.y, window.innerHeight - 360))}px;"
       role="menu"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}

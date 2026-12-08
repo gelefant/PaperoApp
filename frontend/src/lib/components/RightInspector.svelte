@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { api } from '../api';
   import { tr, type Lang } from '../i18n';
   import { hasMathDelimiters } from '../katexLoader';
@@ -197,12 +198,19 @@
   }
 
   $effect(() => {
-    if (!meta) return;
+    if (!meta) {
+      untrack(() => {
+        lastDocId = null;
+      });
+      return;
+    }
     const nextLocked = meta.manual_locked_fields.filter(
       (f) => f !== 'tags' && f !== 'exclude_from_cloud_llm'
     );
     const isDocSwitch = meta.document_id !== lastDocId;
-    const hasUnsavedEdits = !isDocSwitch && (touched.length > 0 || locksModified);
+    const hasUnsavedEdits = untrack(
+      () => !isDocSwitch && (touched.length > 0 || locksModified)
+    );
 
     if (!hasUnsavedEdits) {
       workType = meta.work_type || 'article';
@@ -626,6 +634,8 @@
     saveError = '';
     saveFeedback = '';
     try {
+      touched = [];
+      locksModified = false;
       const res = await onApplySmartPaste(meta.document_id, smartPasteInput.trim());
       smartPasteInput = '';
       if (res?.summary) {
@@ -1140,8 +1150,11 @@
               <button
                 type="button"
                 class="primary"
-                onclick={() =>
-                  onConfirmCandidate(meta.document_id, cand.id, overwriteQueryFields)}
+                onclick={() => {
+                  touched = [];
+                  locksModified = false;
+                  onConfirmCandidate(meta.document_id, cand.id, overwriteQueryFields);
+                }}
               >
                 {lang === 'en' ? 'Confirm' : 'Conferma'}
               </button>

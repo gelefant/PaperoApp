@@ -163,10 +163,30 @@ pub fn format_explorer_select_raw_arg(clean_win_path: &str) -> String {
     format!("/select,\"{sanitized}\"")
 }
 
+#[cfg(not(target_os = "windows"))]
+fn spawn_reaped(cmd: &mut Command) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPIMAGE").is_some() {
+        cmd.env_remove("LD_LIBRARY_PATH")
+            .env_remove("GIO_MODULE_DIR")
+            .env_remove("GTK_PATH");
+    }
+    let mut child = cmd.spawn()?;
+    // Reap short-lived OS launcher wrappers (`open`, `xdg-open`, `osascript`) so they never linger as zombies
+    let _ = std::thread::Builder::new()
+        .name("papero-reap".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 pub fn open_with_os_default(file_path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(file_path).spawn()?;
+        let mut cmd = Command::new("open");
+        cmd.arg(file_path);
+        spawn_reaped(&mut cmd)?;
         return Ok(());
     }
     #[cfg(target_os = "windows")]
@@ -179,16 +199,25 @@ pub fn open_with_os_default(file_path: &Path) -> Result<()> {
         };
         let wide_open: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
         let wide_target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: Both `wide_open` and `wide_target` are valid NUL-terminated UTF-16 buffers.
+        // SAFETY: Initialize COM STA around `ShellExecuteW` per Microsoft docs, balancing
+        // `CoUninitialize` only when `CoInitializeEx` returned `S_OK` / `S_FALSE` (`>= 0`).
         let ret = unsafe {
-            win_shell::ShellExecuteW(
+            let hr_init = win_shell::CoInitializeEx(
+                std::ptr::null_mut(),
+                win_shell::COINIT_APARTMENTTHREADED | win_shell::COINIT_DISABLE_OLE1DDE,
+            );
+            let r = win_shell::ShellExecuteW(
                 std::ptr::null_mut(),
                 wide_open.as_ptr(),
                 wide_target.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 win_shell::SW_SHOWNORMAL,
-            )
+            );
+            if hr_init >= 0 {
+                win_shell::CoUninitialize();
+            }
+            r
         };
         if ret <= 32 {
             let os_err = std::io::Error::last_os_error();
@@ -200,7 +229,9 @@ pub fn open_with_os_default(file_path: &Path) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        Command::new("xdg-open").arg(file_path).spawn()?;
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(file_path);
+        spawn_reaped(&mut cmd)?;
         return Ok(());
     }
     #[allow(unreachable_code)]
@@ -238,7 +269,15 @@ pub fn build_template_argv(template: &str, file_path: &Path, page: u32) -> Resul
 fn spawn_from_template(template: &str, file_path: &Path, page: u32) -> Result<()> {
     let argv = build_template_argv(template, file_path, page)?;
     let (prog, args) = (&argv[0], &argv[1..]);
-    Command::new(prog).args(args).spawn().map_err(|e| {
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPIMAGE").is_some() {
+        cmd.env_remove("LD_LIBRARY_PATH")
+            .env_remove("GIO_MODULE_DIR")
+            .env_remove("GTK_PATH");
+    }
+    cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CoreError::MissingExternalTool {
                 tool: prog.clone(),

@@ -72,6 +72,7 @@
     fitDjvuTextLayerSpans,
     mergeCollinearClientRects,
     onTextSelectionDragEnd,
+    wasTextSelectionDragJustEnded,
   } from '../textLayerSelection';
   import MathMarkdown from './MathMarkdown.svelte';
   import ViewerAnnotationsPane from './ViewerAnnotationsPane.svelte';
@@ -138,6 +139,8 @@
   interface PdfPageParams {
     pdfjsLib: PdfJsModule;
     doc: PDFDocumentProxy;
+    fileId: number;
+    hasOcrText: boolean;
     pageOrd: number;
     scale: number;
     rotation: number;
@@ -151,16 +154,25 @@
   function pdfPageAction(surfaceEl: HTMLDivElement, initial: PdfPageParams) {
     let current = initial;
     let activeTask: RenderTask | null = null;
+    let activeTextLayer: { cancel?: () => void } | null = null;
     let renderedPage: PDFPageProxy | null = null;
     let detachSelection: (() => void) | null = null;
     let renderToken = 0;
     let lastRenderedKey = '';
 
     async function draw(params: PdfPageParams) {
-      const key = `${params.pageOrd}:${params.scale.toFixed(4)}:${params.rotation}:${params.width}x${params.height}`;
+      const key = `${params.fileId}:${params.hasOcrText ? 1 : 0}:${params.pageOrd}:${params.scale.toFixed(4)}:${params.rotation}:${params.width}x${params.height}`;
       if (key === lastRenderedKey) return;
 
       const token = ++renderToken;
+      if (activeTextLayer) {
+        try {
+          activeTextLayer.cancel?.();
+        } catch {
+          // Ignore textLayer cancellation errors
+        }
+        activeTextLayer = null;
+      }
       if (activeTask) {
         const prev = activeTask;
         activeTask = null;
@@ -218,24 +230,73 @@
         activeTask = null;
         lastRenderedKey = key;
 
-        // TextLayer
+        // TextLayer (native PDF text layer, or cached SQLite OCR overlay on scanned PDFs)
         try {
           detachSelection?.();
           detachSelection = null;
           textDiv.textContent = '';
+          textDiv.removeAttribute('data-main-rotation');
           textDiv.style.width = `${Math.floor(viewport.width)}px`;
           textDiv.style.height = `${Math.floor(viewport.height)}px`;
           textDiv.style.setProperty('--scale-factor', String(params.scale));
           const textContent = await page.getTextContent();
           if (token !== renderToken) return;
-          const textLayer = new params.pdfjsLib.TextLayer({
-            textContentSource: textContent,
-            container: textDiv,
-            viewport,
-          });
-          await textLayer.render();
-          if (token !== renderToken) return;
-          detachSelection = attachSelectableTextLayer(textDiv);
+          const hasNativeText =
+            Array.isArray(textContent.items) &&
+            textContent.items.some(
+              (it) => 'str' in it && typeof it.str === 'string' && it.str.trim().length > 0
+            );
+          if (hasNativeText) {
+            const textLayer = new params.pdfjsLib.TextLayer({
+              textContentSource: textContent,
+              container: textDiv,
+              viewport,
+            });
+            activeTextLayer = textLayer;
+            await textLayer.render();
+            if (token !== renderToken) return;
+            activeTextLayer = null;
+            detachSelection = attachSelectableTextLayer(textDiv);
+          } else if (params.hasOcrText) {
+            let ocrSpans = pdfOcrSpansCache.get(params.pageOrd);
+            if (ocrSpans === undefined) {
+              ocrSpans = await api
+                .getPageOcrSpans(params.fileId, params.pageOrd)
+                .catch(() => [] as ExtractedSpan[]);
+              if (token !== renderToken) return;
+              if (pdfOcrSpansCache.size > 200) {
+                const firstKey = pdfOcrSpansCache.keys().next().value;
+                if (firstKey !== undefined) pdfOcrSpansCache.delete(firstKey);
+              }
+              pdfOcrSpansCache.set(params.pageOrd, ocrSpans);
+            }
+            if (token !== renderToken) return;
+            if (ocrSpans.length > 0) {
+              const rot = ((params.rotation % 360) + 360) % 360;
+              const baseW = Math.floor(rot % 180 === 0 ? viewport.width : viewport.height);
+              const baseH = Math.floor(rot % 180 === 0 ? viewport.height : viewport.width);
+              textDiv.style.width = `${baseW}px`;
+              textDiv.style.height = `${baseH}px`;
+              if (rot !== 0) {
+                textDiv.setAttribute('data-main-rotation', String(rot));
+              }
+              const frag = document.createDocumentFragment();
+              for (const sp of ocrSpans) {
+                const el = document.createElement('span');
+                el.className = 'djvu-text-span';
+                el.style.left = `${sp.bbox.x * 100}%`;
+                el.style.top = `${sp.bbox.y * 100}%`;
+                el.dataset.wPct = String(sp.bbox.w * 100);
+                el.style.height = `${sp.bbox.h * 100}%`;
+                el.style.fontSize = `${Math.max(8, sp.bbox.h * baseH * 0.85)}px`;
+                el.textContent = sp.text;
+                frag.appendChild(el);
+              }
+              textDiv.appendChild(frag);
+              fitDjvuTextLayerSpans(textDiv);
+              detachSelection = attachSelectableTextLayer(textDiv);
+            }
+          }
         } catch {
           // Keep rendered canvas even if TextLayer encounters font quirks
         }
@@ -319,6 +380,14 @@
         renderToken++;
         detachSelection?.();
         detachSelection = null;
+        if (activeTextLayer) {
+          try {
+            activeTextLayer.cancel?.();
+          } catch {
+            // Ignore cancellation errors
+          }
+          activeTextLayer = null;
+        }
         if (activeTask) {
           try {
             activeTask.cancel();
@@ -601,7 +670,10 @@
   const djvuImgOrder: string[] = [];
   const djvuSpansOrder: number[] = [];
   const djvuInFlight = new Set<string>();
+  const djvuSpansInFlight = new Set<number>();
   const pdfSearchItemsCache = new Map<string, PositionedTextItem[]>();
+  const pdfOcrSpansCache = new Map<number, ExtractedSpan[]>();
+  let textBoxPatchPromise: Promise<void> = Promise.resolve();
 
   let destroyed = false;
   let loadSeq = 0;
@@ -1313,8 +1385,9 @@
     }
   }
 
-  function handleViewportMouseUp() {
+  function handleViewportMouseUp(fromDragEnd = false) {
     if (snipMode || inkMode || !scrollEl || !info) return;
+    if (!fromDragEnd && wasTextSelectionDragJustEnded()) return;
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       selectionPopover = null;
@@ -1746,6 +1819,7 @@
   ) {
     const existing = annotations.find((a) => a.id === annId);
     if (!existing) return;
+    const activeFid = fileId;
     const nextColor = patch.color ?? (existing.color as InkColor);
     const nextStyle: TextNoteStyle = {
       font_family: patch.fontFamily ?? getNoteFontFamily(existing),
@@ -1754,18 +1828,25 @@
     annotations = annotations.map((a) =>
       a.id === annId ? { ...a, color: nextColor, text_style: nextStyle } : a
     );
-    try {
-      await api.updateFileAnnotation(annId, {
-        color: nextColor,
-        text_style: nextStyle,
+    textBoxPatchPromise = textBoxPatchPromise
+      .then(async () => {
+        await api.updateFileAnnotation(annId, {
+          color: nextColor,
+          text_style: nextStyle,
+        });
+        if (!destroyed && activeFid === fileId) {
+          await refreshAnnotations(activeFid);
+          onAnnotationsChanged?.();
+        }
+      })
+      .catch((e) => {
+        if (!destroyed) {
+          onStatusMessage?.(
+            lang === 'en' ? `Failed updating note: ${String(e)}` : `Errore modifica nota: ${String(e)}`
+          );
+        }
       });
-      await refreshAnnotations(fileId);
-      onAnnotationsChanged?.();
-    } catch (e) {
-      onStatusMessage?.(
-        lang === 'en' ? `Failed updating note: ${String(e)}` : `Errore modifica nota: ${String(e)}`
-      );
-    }
+    return textBoxPatchPromise;
   }
 
   function handleSelectToolbarColor(nextColor: InkColor) {
@@ -1844,6 +1925,9 @@
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    if (activeTextBox && activeTextBox.annotationId !== annotationId) {
+      void commitActiveTextBox();
+    }
     const handleEl = e.currentTarget as HTMLElement;
     const slotEl = handleEl.closest<HTMLElement>('.page-slot');
     if (!slotEl) return;
@@ -2074,17 +2158,21 @@
             liveSlotEl && hiStrokes.length > 0
               ? extractExactTextUnderStrokes(liveSlotEl, hiStrokes, activeRot)
               : precomputedBatchQuoted;
-          const mergedQuoted =
-            domQuoted ||
-            mergeTargets
-              .map((a) => a.quoted_text.trim())
-              .filter(Boolean)
-              .join(' ');
+          const mergedQuoted = domQuoted
+            ? domQuoted
+            : mergeTargets
+                .map((a) => a.quoted_text.trim())
+                .filter(Boolean)
+                .join(' ');
 
           await api.updateFileAnnotation(primary.id, {
             rects: [mergedRect],
             strokes: mergedStrokes,
-            quoted_text: mergedQuoted || null,
+            ...(domQuoted
+              ? { quoted_text: domQuoted }
+              : mergeTargets.length > 1 && mergedQuoted
+                ? { quoted_text: mergedQuoted }
+                : {}),
             note_markdown: mergedNotes,
             image_data_url: preview,
           });
@@ -2251,12 +2339,15 @@
 
     if (activeEraser && activeEraser.pageOrd === pageOrd && activeEraser.pointerId === e.pointerId) {
       e.preventDefault();
+      const overlayRect = overlay.getBoundingClientRect();
+      if (overlayRect.width <= 0 || overlayRect.height <= 0) return;
       const events =
         typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
       const list = events.length > 0 ? events : [e];
       for (const ev of list) {
-        const pt = pointerToCanonical(overlay, ev);
-        if (!pt) continue;
+        const vx = (ev.clientX - overlayRect.left) / overlayRect.width;
+        const vy = (ev.clientY - overlayRect.top) / overlayRect.height;
+        const pt = viewportToCanonicalPoint(vx, vy, rotationDeg);
         applyEraserSegment(activeEraser, activeEraser.lastCanonical, pt);
         activeEraser.lastCanonical = pt;
       }
@@ -2272,6 +2363,8 @@
     }
     e.preventDefault();
 
+    const overlayRect = overlay.getBoundingClientRect();
+    if (overlayRect.width <= 0 || overlayRect.height <= 0) return;
     const events =
       typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
     const list = events.length > 0 ? events : [e];
@@ -2279,8 +2372,9 @@
     let added = false;
 
     for (const ev of list) {
-      const pt = pointerToCanonical(overlay, ev);
-      if (!pt) continue;
+      const vx = (ev.clientX - overlayRect.left) / overlayRect.width;
+      const vy = (ev.clientY - overlayRect.top) / overlayRect.height;
+      const pt = viewportToCanonicalPoint(vx, vy, rotationDeg);
       const prev = pts[pts.length - 1];
       const dx = pt[0] - prev[0];
       const dy = pt[1] - prev[1];
@@ -2428,26 +2522,37 @@
       return;
     }
 
-    // 2. Otherwise remove stroke from persisted SQLite annotation (or delete annotation if empty!)
-    await inkSavingPromise;
-    const owner = annotations.find(
-      (a) => a.page_ord === last.pageOrd && a.kind === 'ink' && a.strokes?.some((s) => s.id === last.stroke.id)
-    );
-    if (!owner) return;
-    const kept = (owner.strokes ?? []).filter((s) => s.id !== last.stroke.id);
-    if (kept.length === 0) {
-      await api.deleteFileAnnotation(owner.id);
-    } else {
-      const nextRect = computeStrokesBoundingRect(kept);
-      const preview = renderInkPreviewDataUrl(kept, pageAspectRatio(last.pageOrd));
-      await api.updateFileAnnotation(owner.id, {
-        strokes: kept,
-        rects: nextRect ? [nextRect] : owner.rects,
-        image_data_url: preview,
-      });
-    }
-    await refreshAnnotations(fileId);
-    onAnnotationsChanged?.();
+    // 2. Otherwise remove stroke from persisted SQLite annotation (chained onto inkSavingPromise)
+    const activeFid = fileId;
+    inkSavingPromise = inkSavingPromise
+      .then(async () => {
+        if (destroyed || activeFid !== fileId) return;
+        const owner = annotations.find(
+          (a) =>
+            a.page_ord === last.pageOrd &&
+            a.kind === 'ink' &&
+            a.strokes?.some((s) => s.id === last.stroke.id)
+        );
+        if (!owner) return;
+        const kept = (owner.strokes ?? []).filter((s) => s.id !== last.stroke.id);
+        if (kept.length === 0) {
+          await api.deleteFileAnnotation(owner.id);
+        } else {
+          const nextRect = computeStrokesBoundingRect(kept);
+          const preview = renderInkPreviewDataUrl(kept, pageAspectRatio(last.pageOrd));
+          await api.updateFileAnnotation(owner.id, {
+            strokes: kept,
+            rects: nextRect ? [nextRect] : owner.rects,
+            image_data_url: preview,
+          });
+        }
+        if (!destroyed && activeFid === fileId) {
+          await refreshAnnotations(activeFid);
+          onAnnotationsChanged?.();
+        }
+      })
+      .catch(() => {});
+    return inkSavingPromise;
   }
 
   async function handleInkRedo() {
@@ -2467,12 +2572,14 @@
     id: number,
     noteMarkdown: string,
     color?: string,
-    inkTranscript?: string | null
+    inkTranscript?: string | null,
+    quotedText?: string | null
   ) {
     await api.updateFileAnnotation(id, {
       note_markdown: noteMarkdown,
       color: color ?? null,
       ...(inkTranscript !== undefined ? { ink_transcript: inkTranscript } : {}),
+      ...(quotedText !== undefined ? { quoted_text: quotedText } : {}),
     });
     await refreshAnnotations(fileId);
     onAnnotationsChanged?.();
@@ -2541,17 +2648,18 @@
       const updated = await api.retranscribeInkAnnotation(id);
       annotations = annotations.map((a) => (a.id === updated.id ? updated : a));
       onAnnotationsChanged?.();
-      if (updated.ink_transcript?.trim()) {
+      const recognized = updated.quoted_text?.trim() || updated.ink_transcript?.trim() || '';
+      if (recognized) {
         onStatusMessage?.(
           lang === 'en'
-            ? `OCR updated: “${updated.ink_transcript.trim().slice(0, 80)}”`
-            : `OCR aggiornato: «${updated.ink_transcript.trim().slice(0, 80)}»`
+            ? `OCR updated: “${recognized.slice(0, 80)}”`
+            : `OCR aggiornato: «${recognized.slice(0, 80)}»`
         );
       } else {
         onStatusMessage?.(
           lang === 'en'
-            ? 'No text recognized by the configured handwriting OCR engine.'
-            : 'Nessun testo riconosciuto dal motore OCR calligrafico configurato.'
+            ? 'No text recognized by the configured OCR engine.'
+            : 'Nessun testo riconosciuto dal motore OCR configurato.'
         );
       }
     } catch (e) {
@@ -2596,7 +2704,9 @@
     loadError = null;
     djvuSpansCache = {};
     djvuSpansOrder.length = 0;
+    djvuSpansInFlight.clear();
     pdfSearchItemsCache.clear();
+    pdfOcrSpansCache.clear();
     revokeAllDjvuUrls();
 
     if (activeLoadingTask) {
@@ -2871,13 +2981,16 @@
   }
 
   async function ensureDjvuText(pageOrd: number, seq = loadSeq) {
-    if (djvuSpansCache[pageOrd] !== undefined) return;
+    if (djvuSpansCache[pageOrd] !== undefined || djvuSpansInFlight.has(pageOrd)) return;
+    djvuSpansInFlight.add(pageOrd);
     const activeFid = fileId;
     try {
       const spans = await api.getDjvuPageText(activeFid, pageOrd);
       if (destroyed || seq !== loadSeq || fileId !== activeFid) return;
       const next = { ...djvuSpansCache, [pageOrd]: spans };
-      djvuSpansOrder.push(pageOrd);
+      if (!djvuSpansOrder.includes(pageOrd)) {
+        djvuSpansOrder.push(pageOrd);
+      }
       let scanIdx = 0;
       while (djvuSpansOrder.length > DJVU_SPANS_CACHE_LIMIT && scanIdx < djvuSpansOrder.length) {
         const cand = djvuSpansOrder[scanIdx];
@@ -2893,6 +3006,8 @@
       if (!destroyed && seq === loadSeq && fileId === activeFid) {
         djvuSpansCache = { ...djvuSpansCache, [pageOrd]: [] };
       }
+    } finally {
+      djvuSpansInFlight.delete(pageOrd);
     }
   }
 
@@ -2942,10 +3057,12 @@
         canvas.width = 0;
         canvas.height = 0;
         if (renderedThumbPage) {
-          try {
-            renderedThumbPage.cleanup();
-          } catch {
-            // Ignore cleanup
+          if (pageOrd < visibleRange.start || pageOrd > visibleRange.end) {
+            try {
+              renderedThumbPage.cleanup();
+            } catch {
+              // Ignore cleanup
+            }
           }
           renderedThumbPage = null;
         }
@@ -2994,6 +3111,8 @@
       if (info.format === 'pdf' && pdfDoc && pdfjsMod) {
         const doc = pdfDoc;
         const pdfjsLib = pdfjsMod;
+        const fid = fileId;
+        const hasOcr = Boolean(info.has_ocr_text);
         for (let p = 1; p <= doc.numPages; p++) {
           if (destroyed || seq !== docSearchSeq || activeLoad !== loadSeq) return;
           const cacheKey = `${p}:${rot}`;
@@ -3004,13 +3123,30 @@
               const vp = page.getViewport({ scale: 1, rotation: (page.rotate + rot) % 360 });
               const tc = await page.getTextContent();
               items = pdfTextContentToPositionedItems(tc.items, vp, pdfjsLib.Util.transform);
+              if (items.length === 0 && hasOcr) {
+                let ocrSpans = pdfOcrSpansCache.get(p);
+                if (ocrSpans === undefined) {
+                  ocrSpans = await api.getPageOcrSpans(fid, p).catch(() => [] as ExtractedSpan[]);
+                  pdfOcrSpansCache.set(p, ocrSpans);
+                }
+                const mappedSpans =
+                  rot === 0
+                    ? ocrSpans
+                    : ocrSpans.map((sp) => ({
+                        ...sp,
+                        bbox: canonicalRectToViewportRect(sp.bbox, rot),
+                      }));
+                items = djvuSpansToPositionedItems(mappedSpans);
+              }
               if (pdfSearchItemsCache.size > 400) {
                 const firstKey = pdfSearchItemsCache.keys().next().value;
                 if (firstKey) pdfSearchItemsCache.delete(firstKey);
               }
               pdfSearchItemsCache.set(cacheKey, items);
             } finally {
-              page.cleanup();
+              if (p < visibleRange.start || p > visibleRange.end) {
+                page.cleanup();
+              }
             }
           }
           const found = findMatchesInPositionedItems(items, q, p);
@@ -3025,7 +3161,14 @@
         for (let p = 1; p <= total; p++) {
           if (destroyed || seq !== docSearchSeq || activeLoad !== loadSeq) return;
           const spans = djvuSpansCache[p] ?? (await api.getDjvuPageText(fid, p).catch(() => []));
-          const items = djvuSpansToPositionedItems(spans);
+          const mappedSpans =
+            rot === 0
+              ? spans
+              : spans.map((sp) => ({
+                  ...sp,
+                  bbox: canonicalRectToViewportRect(sp.bbox, rot),
+                }));
+          const items = djvuSpansToPositionedItems(mappedSpans);
           const found = findMatchesInPositionedItems(items, q, p);
           for (const m of found) allMatches.push(m);
           if (p % 15 === 0) {
@@ -3162,7 +3305,7 @@
       const startEl =
         startNode instanceof HTMLElement ? startNode : startNode.parentElement;
       if (startEl && scrollEl.contains(startEl)) {
-        handleViewportMouseUp();
+        handleViewportMouseUp(true);
       }
     });
     void listen<{ file_id: number | null; blake3_hash: string; annotation_id: number }>(
@@ -3187,8 +3330,14 @@
   });
 
   onDestroy(() => {
-    void flushAllPendingInk();
-    void commitActiveTextBox();
+    const hadPendingAnnotations =
+      Object.values(pendingInkByPage).some((arr) => arr.length > 0) || Boolean(activeTextBox);
+    const flushPromises = [flushAllPendingInk(), commitActiveTextBox()];
+    if (hadPendingAnnotations) {
+      void Promise.allSettled(flushPromises).then(() => {
+        onAnnotationsChanged?.();
+      });
+    }
     unlistenAnnotationUpdated?.();
     unlistenAnnotationUpdated = null;
     flushReadingStateNow();
@@ -3206,7 +3355,9 @@
     clearLinkPreviewTimers();
     linkPreviewCache.clear();
     resizeObserver?.disconnect();
+    djvuSpansInFlight.clear();
     pdfSearchItemsCache.clear();
+    pdfOcrSpansCache.clear();
     revokeAllDjvuUrls();
     if (activeLoadingTask) {
       try {
@@ -4012,7 +4163,7 @@
       class="scroll-viewport mode-{colorMode}"
       bind:this={scrollEl}
       onscroll={handleViewportScroll}
-      onmouseup={handleViewportMouseUp}
+      onmouseup={() => handleViewportMouseUp(false)}
       onpointerdown={(e) => {
         const target = e.target as HTMLElement | null;
         if (target && !target.closest('.visual-text-box')) {
@@ -4057,6 +4208,8 @@
                   use:pdfPageAction={{
                     pdfjsLib: pdfjsMod,
                     doc: pdfDoc,
+                    fileId: info.file_id,
+                    hasOcrText: Boolean(info.has_ocr_text),
                     pageOrd: slot.pageOrd,
                     scale: slot.scale,
                     rotation: rotationDeg,
@@ -4104,7 +4257,8 @@
                     {#each djvuSpansCache[slot.pageOrd] ?? [] as sp}
                       <span
                         class="djvu-text-span"
-                        style="left: {sp.bbox.x * 100}%; top: {sp.bbox.y * 100}%; width: {sp.bbox.w * 100}%; height: {sp.bbox.h * 100}%; font-size: {Math.max(8, sp.bbox.h * slot.height * 0.85)}px;"
+                        data-w-pct={sp.bbox.w * 100}
+                        style="left: {sp.bbox.x * 100}%; top: {sp.bbox.y * 100}%; height: {sp.bbox.h * 100}%; font-size: {Math.max(8, sp.bbox.h * (rotationDeg === 90 || rotationDeg === 270 ? slot.width : slot.height) * 0.85)}px;"
                       >{sp.text}</span>
                     {/each}
                   </div>
@@ -4543,6 +4697,9 @@
                   onpointerdown={(e) => handleSnipPointerDown(slot.pageOrd, e)}
                   onpointermove={(e) => handleSnipPointerMove(slot.pageOrd, e)}
                   onpointerup={(e) => handleSnipPointerUp(slot.pageOrd, e)}
+                  onpointercancel={() => {
+                    snipDrag = null;
+                  }}
                 >
                   {#if snipDrag && snipDrag.pageOrd === slot.pageOrd}
                     {@const dx = Math.min(snipDrag.startX, snipDrag.curX)}

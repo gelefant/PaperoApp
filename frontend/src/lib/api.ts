@@ -236,6 +236,8 @@ export const api = {
     invoke<ArrayBuffer>('render_djvu_page_cmd', { fileId, pageOrd, dpi }),
   getDjvuPageText: (fileId: number, pageOrd: number) =>
     invoke<ExtractedSpan[]>('get_djvu_page_text', { fileId, pageOrd }),
+  getPageOcrSpans: (fileId: number, pageOrd: number) =>
+    invoke<ExtractedSpan[]>('get_page_ocr_spans', { fileId, pageOrd }),
 
   openFileExternal: (
     fileId: number,

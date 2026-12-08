@@ -839,7 +839,8 @@ pub fn parse_csl_json_work(w: &Value) -> Option<BibliographicRecord> {
 }
 
 fn strip_jats_tags(raw: &str) -> String {
-    let re = regex::Regex::new(r"<[^>]+>").unwrap();
+    static JATS_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = JATS_RE.get_or_init(|| regex::Regex::new(r"<[^>]+>").expect("valid JATS regex"));
     re.replace_all(raw, " ")
         .split_whitespace()
         .collect::<Vec<_>>()

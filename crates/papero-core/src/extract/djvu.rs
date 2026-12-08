@@ -132,6 +132,15 @@ pub(crate) fn prepare_cli_input_path(path: &Path) -> Result<PreparedCliInputPath
     let staged = stage_dir.join(format!("djvu_{}_{seq}.djvu", std::process::id()));
     if std::fs::hard_link(&clean_path, &staged).is_err() {
         std::fs::copy(&clean_path, &staged)?;
+        // Clear read-only attribute on copied temp files so `Drop` never leaks copies on Windows
+        if let Ok(meta) = std::fs::metadata(&staged) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&staged, perms);
+            }
+        }
     }
     Ok(PreparedCliInputPath {
         effective_path: staged.clone(),

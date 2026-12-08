@@ -1,11 +1,11 @@
 use crate::error::Result;
-use crate::extract::types::{unpack_bboxes, NormalizedRect, OutlineItem};
+use crate::extract::types::{unpack_bboxes, ExtractedSpan, NormalizedRect, OutlineItem};
 use crate::fs::roots::resolve_rel_path;
 use crate::index::bm25::Bm25Hit;
 use crate::text_norm::normalize_math_text;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -580,6 +580,7 @@ pub struct FileViewerInfo {
     pub byte_size: u64,
     pub page_count: u32,
     pub is_available: bool,
+    pub has_ocr_text: bool,
     pub abs_path: String,
     pub pages: Vec<FilePageInfo>,
     pub outline: Vec<OutlineItem>,
@@ -828,18 +829,31 @@ pub fn get_file_viewer_info(conn: &Connection, file_id: i64) -> Result<Option<Fi
     };
 
     let mut stmt = conn.prepare(
-        "SELECT page_ord, printed_label, width_pts, height_pts
+        "SELECT page_ord, printed_label, width_pts, height_pts, text_source
          FROM file_pages WHERE file_id = ?1 ORDER BY page_ord ASC",
     )?;
+    let mut has_ocr_text = false;
     let pages: Vec<FilePageInfo> = stmt
         .query_map(params![file_id], |r| {
-            Ok(FilePageInfo {
-                page_ord: r.get::<_, i64>(0)? as u32,
-                printed_label: r.get(1)?,
-                width_pts: r.get::<_, f64>(2)? as f32,
-                height_pts: r.get::<_, f64>(3)? as f32,
-            })
+            let src: String = r.get(4)?;
+            Ok((
+                FilePageInfo {
+                    page_ord: r.get::<_, i64>(0)? as u32,
+                    printed_label: r.get(1)?,
+                    width_pts: r.get::<_, f64>(2)? as f32,
+                    height_pts: r.get::<_, f64>(3)? as f32,
+                },
+                src,
+            ))
         })?
+        .map(|res| {
+            res.map(|(info, src)| {
+                if src == "ocr" {
+                    has_ocr_text = true;
+                }
+                info
+            })
+        })
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let outline: Vec<OutlineItem> = loc
@@ -867,6 +881,7 @@ pub fn get_file_viewer_info(conn: &Connection, file_id: i64) -> Result<Option<Fi
         byte_size,
         page_count,
         is_available: loc.is_available,
+        has_ocr_text,
         abs_path: loc.abs_path.to_string_lossy().into_owned(),
         pages,
         outline,
@@ -875,6 +890,109 @@ pub fn get_file_viewer_info(conn: &Connection, file_id: i64) -> Result<Option<Fi
         custom_zoom: reading_state.as_ref().map(|s| s.custom_zoom),
         rotation_deg: reading_state.as_ref().map(|s| s.rotation_deg).unwrap_or(0),
     }))
+}
+
+/// Reconstructs deduplicated top-left line [`ExtractedSpan`]s for an OCR'd page directly
+/// from `passages` (`text_content` lines paired 1-to-1 with `bboxes_blob`) so scanned PDFs
+/// with completed full-document OCR expose a selectable text overlay in the viewer without
+/// touching the read-only source file on disk.
+pub fn load_file_page_ocr_spans(
+    conn: &Connection,
+    file_id: i64,
+    page_ord: u32,
+) -> Result<Vec<ExtractedSpan>> {
+    let text_source: Option<String> = conn
+        .query_row(
+            "SELECT text_source FROM file_pages WHERE file_id = ?1 AND page_ord = ?2",
+            params![file_id, page_ord.max(1) as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if text_source.as_deref() != Some("ocr") {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT text_content, bboxes_blob
+         FROM passages
+         WHERE file_id = ?1 AND page_ord = ?2 AND is_alt_formula = 0
+         ORDER BY chunk_index ASC",
+    )?;
+    let rows = stmt.query_map(params![file_id, page_ord.max(1) as i64], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+
+    let mut spans: Vec<ExtractedSpan> = Vec::new();
+    let mut seen: HashSet<(i32, i32, i32, i32, String)> = HashSet::new();
+
+    for row in rows {
+        let (text_content, blob) = row?;
+        let bboxes = unpack_bboxes(&blob);
+        if bboxes.is_empty() {
+            continue;
+        }
+        let lines: Vec<&str> = text_content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() != bboxes.len() {
+            continue;
+        }
+        for (line, bbox) in lines.into_iter().zip(bboxes) {
+            if bbox.w <= 0.001 || bbox.h <= 0.001 {
+                continue;
+            }
+            let key = (
+                (bbox.x * 1000.0).round() as i32,
+                (bbox.y * 1000.0).round() as i32,
+                (bbox.w * 1000.0).round() as i32,
+                (bbox.h * 1000.0).round() as i32,
+                line.to_string(),
+            );
+            if seen.insert(key) {
+                spans.push(ExtractedSpan {
+                    text: line.to_string(),
+                    bbox,
+                });
+            }
+        }
+    }
+
+    // Total-order two-pass visual line sort (avoids non-transitive comparator panics in driftsort)
+    spans.sort_by(|a, b| {
+        a.bbox
+            .y
+            .total_cmp(&b.bbox.y)
+            .then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
+    });
+    let mut ordered: Vec<ExtractedSpan> = Vec::with_capacity(spans.len());
+    let mut line_buf: Vec<ExtractedSpan> = Vec::new();
+    let mut anchor_y = 0.0_f32;
+    let mut anchor_h = 0.0_f32;
+    for sp in spans {
+        if line_buf.is_empty() {
+            anchor_y = sp.bbox.y;
+            anchor_h = sp.bbox.h;
+            line_buf.push(sp);
+        } else {
+            let line_tol = (anchor_h.min(sp.bbox.h) * 0.5).max(0.005);
+            if (sp.bbox.y - anchor_y).abs() <= line_tol {
+                line_buf.push(sp);
+            } else {
+                line_buf.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+                ordered.append(&mut line_buf);
+                anchor_y = sp.bbox.y;
+                anchor_h = sp.bbox.h;
+                line_buf.push(sp);
+            }
+        }
+    }
+    if !line_buf.is_empty() {
+        line_buf.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+        ordered.append(&mut line_buf);
+    }
+    Ok(ordered)
 }
 
 /// Hydrates BM25 hits from SQLite and groups them by `document_id` (score = max of passages).
@@ -1097,4 +1215,110 @@ pub fn list_file_statements(conn: &Connection, file_id: i64) -> Result<Vec<FileS
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::repos::roots::{insert_source_root, NewSourceRoot};
+    use crate::db::Database;
+    use crate::extract::types::pack_bboxes;
+
+    #[test]
+    fn load_file_page_ocr_spans_reconstructs_and_deduplicates_overlapping_chunks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("papero.db"), 2).unwrap();
+        let w = db.writer();
+        insert_source_root(
+            &w,
+            &NewSourceRoot {
+                id: "r1".into(),
+                label: "Lib".into(),
+                root_path: tmp.path().to_string_lossy().into_owned(),
+                is_network_or_cloud: false,
+            },
+        )
+        .unwrap();
+        let doc_id = create_heuristic_document(&w, "Scanned Paper").unwrap();
+        let file_id = insert_file_record(
+            &w,
+            &NewFileRecord {
+                document_id: doc_id,
+                root_id: "r1",
+                rel_path: "scan.pdf",
+                format: "pdf",
+                size_bytes: 100,
+                mtime_ns: 1,
+                blake3_hash: "h_scan",
+                index_state: "bm25_done",
+            },
+        )
+        .unwrap();
+
+        let b1 = NormalizedRect {
+            x: 0.1,
+            y: 0.1,
+            w: 0.4,
+            h: 0.02,
+        };
+        let b2 = NormalizedRect {
+            x: 0.1,
+            y: 0.14,
+            w: 0.45,
+            h: 0.02,
+        };
+        let b3 = NormalizedRect {
+            x: 0.1,
+            y: 0.18,
+            w: 0.35,
+            h: 0.02,
+        };
+        replace_file_ocr_pages_and_passages(
+            &w,
+            file_id,
+            1,
+            &[FilePageInsert {
+                file_id,
+                page_ord: 1,
+                printed_label: None,
+                width_pts: 595.0,
+                height_pts: 842.0,
+                text_source: "ocr".into(),
+            }],
+            &[
+                PassageInsert {
+                    document_id: doc_id,
+                    file_id,
+                    page_ord: 1,
+                    printed_label: None,
+                    chunk_index: 0,
+                    is_alt_formula: false,
+                    token_count: 6,
+                    text_content: "Line one\nLine two".into(),
+                    bboxes_blob: pack_bboxes(&[b1, b2]),
+                },
+                PassageInsert {
+                    document_id: doc_id,
+                    file_id,
+                    page_ord: 1,
+                    printed_label: None,
+                    chunk_index: 1,
+                    is_alt_formula: false,
+                    token_count: 6,
+                    text_content: "Line two\nLine three".into(),
+                    bboxes_blob: pack_bboxes(&[b2, b3]),
+                },
+            ],
+        )
+        .unwrap();
+
+        let spans = load_file_page_ocr_spans(&w, file_id, 1).unwrap();
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].text, "Line one");
+        assert_eq!(spans[1].text, "Line two");
+        assert_eq!(spans[2].text, "Line three");
+
+        let viewer = get_file_viewer_info(&w, file_id).unwrap().unwrap();
+        assert!(viewer.has_ocr_text);
+    }
 }

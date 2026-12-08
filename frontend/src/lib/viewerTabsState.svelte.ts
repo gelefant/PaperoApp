@@ -234,7 +234,11 @@ export function createViewerTabsState() {
       if (!remaining.some((t) => t.tabId === activeTabId)) {
         activeTabId = remaining[0]?.tabId ?? null;
       }
-      if (!remaining.some((t) => t.tabId === splitTabId) || remaining.length < 2) {
+      if (
+        !remaining.some((t) => t.tabId === splitTabId) ||
+        splitTabId === activeTabId ||
+        remaining.length < 2
+      ) {
         splitTabId = null;
         focusedPane = 'primary';
       }

@@ -107,6 +107,7 @@ export interface FileViewerInfo {
   page_count: number;
   byte_size: number;
   is_available: boolean;
+  has_ocr_text?: boolean;
   abs_path: string;
   pages: FilePageInfo[];
   outline: OutlineItem[];

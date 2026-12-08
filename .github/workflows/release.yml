@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundles: deb,appimage
           - os: windows-latest
@@ -187,11 +187,14 @@ jobs:
           codesign --force --deep --sign - "${APP_PATH}"
           codesign --verify --deep --strict "${APP_PATH}"
 
+          APP_VER=""
           ARCH_LABEL="aarch64"
-          if [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
-            ARCH_LABEL="x64"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            if [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
+              ARCH_LABEL="x64"
+            fi
+            APP_VER="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
           fi
-          APP_VER="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
           mkdir -p "${BUNDLE_DIR}/dmg" dist-artifacts
           DMG_STAGE="$(mktemp -d)"
           cp -R "${APP_PATH}" "${DMG_STAGE}/Papero.app"
@@ -205,13 +208,25 @@ jobs:
         run: |
           mkdir -p dist-artifacts
           BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
+          APP_VER=""
+          ARCH_LABEL="aarch64"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            if [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
+              ARCH_LABEL="x64"
+            fi
+            APP_VER="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+          fi
           for ext in deb AppImage msi exe sig tar.gz zip; do
             while IFS= read -r -d '' f; do
               base="$(basename "$f")"
               if [[ "$base" == "control.tar.gz" || "$base" == "data.tar.gz" ]]; then
                 continue
               fi
-              cp "$f" dist-artifacts/
+              dest_name="$base"
+              if [[ "${{ runner.os }}" == "macOS" && "$base" == Papero.app.tar.gz* ]]; then
+                dest_name="${base/Papero.app/Papero_${APP_VER}_${ARCH_LABEL}.app}"
+              fi
+              cp "$f" "dist-artifacts/${dest_name}"
             done < <(find "${BUNDLE_DIR}" -type f -name "*.${ext}" -print0 2>/dev/null || true)
           done
 

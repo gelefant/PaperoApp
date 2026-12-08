@@ -1,7 +1,7 @@
 use crate::state::{read_file_range_at, AppState, ViewerFileError};
 use papero_core::db::repos::docs::{
-    get_file_location, get_file_viewer_info, list_file_statements, FileStatementItem,
-    FileViewerInfo,
+    get_file_location, get_file_viewer_info, list_file_statements, load_file_page_ocr_spans,
+    FileStatementItem, FileViewerInfo,
 };
 use papero_core::extract::djvu::{
     extract_djvu_single_page_spans, probe_djvu_page_count_and_outline,
@@ -146,6 +146,21 @@ pub async fn get_djvu_page_text(
             .clone();
         extract_djvu_single_page_spans(&info.abs_path, page_ord, djvused_bin.as_deref())
             .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_page_ocr_spans(
+    state: State<'_, Arc<AppState>>,
+    file_id: i64,
+    page_ord: u32,
+) -> Result<Vec<ExtractedSpan>, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let r = db.reader();
+        load_file_page_ocr_spans(&r, file_id, page_ord).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

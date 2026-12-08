@@ -229,7 +229,7 @@ pub fn ppm_to_png(ppm: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn parse_p6_ppm(data: &[u8]) -> Result<(u32, u32, &[u8])> {
+pub(crate) fn parse_p6_ppm(data: &[u8]) -> Result<(u32, u32, &[u8])> {
     let mut pos = 0usize;
     let mut tokens: Vec<String> = Vec::with_capacity(4);
 

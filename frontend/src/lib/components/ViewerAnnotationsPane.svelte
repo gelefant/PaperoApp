@@ -16,7 +16,8 @@
       id: number,
       noteMarkdown: string,
       color?: string,
-      inkTranscript?: string | null
+      inkTranscript?: string | null,
+      quotedText?: string | null
     ) => Promise<void>;
     onRetranscribeInk?: (id: number) => Promise<void>;
     onDelete: (id: number) => Promise<void>;
@@ -43,6 +44,7 @@
   let editingId = $state<number | null>(null);
   let draftNote = $state('');
   let draftTranscript = $state('');
+  let draftQuoted = $state('');
   let draftColor = $state('yellow');
   let exporting = $state(false);
   let exportingPdf = $state(false);
@@ -73,6 +75,21 @@
     return a.kind === 'note' && !a.quoted_text.trim() && a.rects.length === 1;
   }
 
+  function hasHighlighterStroke(a: FileAnnotation): boolean {
+    return Boolean(a.strokes?.some((s) => s.tool === 'highlighter'));
+  }
+
+  function hasPenStroke(a: FileAnnotation): boolean {
+    return Boolean(a.strokes?.some((s) => s.tool !== 'highlighter'));
+  }
+
+  function canEditQuotedText(a: FileAnnotation): boolean {
+    return (
+      a.kind === 'snip' ||
+      (a.kind === 'ink' && (hasHighlighterStroke(a) || Boolean(a.quoted_text.trim())))
+    );
+  }
+
   function startEdit(a: FileAnnotation) {
     if (isVisualOnPageTextNote(a) && onEditVisualTextNote) {
       editingId = null;
@@ -82,6 +99,7 @@
     editingId = a.id;
     draftNote = a.note_markdown;
     draftTranscript = a.ink_transcript ?? '';
+    draftQuoted = a.quoted_text ?? '';
     draftColor = a.color;
   }
 
@@ -90,7 +108,10 @@
       a.id,
       draftNote,
       draftColor,
-      a.kind === 'ink' ? draftTranscript : undefined
+      a.kind === 'ink' && (hasPenStroke(a) || Boolean(a.ink_transcript?.trim()))
+        ? draftTranscript
+        : undefined,
+      canEditQuotedText(a) ? draftQuoted : undefined
     );
     editingId = null;
   }
@@ -198,11 +219,11 @@
               <span class="ann-pg">p. {a.page_ord}</span>
             </button>
             <div class="ann-card-actions">
-              {#if a.kind === 'ink' && onRetranscribeInk}
+              {#if (a.kind === 'ink' || a.kind === 'snip') && onRetranscribeInk}
                 <button
                   type="button"
                   class="tiny-act"
-                  disabled={ocrBusyId === a.id}
+                  disabled={ocrBusyId !== null}
                   title={tr(lang, 'rerunInkOcrTip')}
                   onclick={() => void triggerRetranscribe(a.id)}
                 >
@@ -254,7 +275,26 @@
 
           {#if editingId === a.id}
             <div class="ann-editor">
-              {#if a.kind === 'ink'}
+              {#if canEditQuotedText(a)}
+                <label class="ann-edit-lbl">
+                  <span>{lang === 'en' ? 'Highlighted text (OCR)' : 'Testo evidenziato (OCR)'}</span>
+                  <input
+                    type="text"
+                    class="ann-transcript-input"
+                    placeholder={lang === 'en'
+                      ? 'Highlighted text from page…'
+                      : 'Testo evidenziato dalla pagina…'}
+                    bind:value={draftQuoted}
+                    onkeydown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        editingId = null;
+                      }
+                    }}
+                  />
+                </label>
+              {/if}
+              {#if a.kind === 'ink' && (hasPenStroke(a) || Boolean(a.ink_transcript?.trim()))}
                 <label class="ann-edit-lbl">
                   <span>{tr(lang, 'inkTranscriptLabel')}</span>
                   <input
@@ -262,6 +302,12 @@
                     class="ann-transcript-input"
                     placeholder={tr(lang, 'inkTranscriptPlaceholder')}
                     bind:value={draftTranscript}
+                    onkeydown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        editingId = null;
+                      }
+                    }}
                   />
                 </label>
               {/if}
@@ -274,6 +320,7 @@
                     e.preventDefault();
                     void saveEdit(a);
                   } else if (e.key === 'Escape') {
+                    e.stopPropagation();
                     editingId = null;
                   }
                 }}

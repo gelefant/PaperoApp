@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -22,7 +22,6 @@ notify = "7"
 notify-debouncer-full = "0.4"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-22"] }
 pdfium-render = { version = "=0.8.37", default-features = false, features = ["pdfium_7543", "thread_safe", "image"] }
-percent-encoding = "2"
 png = "0.18"
 quick-xml = "0.42"
 rayon = "1"

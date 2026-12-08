@@ -348,6 +348,7 @@ pub fn run() {
             commands::read_pdf_range_cmd,
             commands::render_djvu_page_cmd,
             commands::get_djvu_page_text,
+            commands::get_page_ocr_spans,
             commands::open_file_external,
             commands::reveal_file_in_folder,
             commands::list_external_presets,

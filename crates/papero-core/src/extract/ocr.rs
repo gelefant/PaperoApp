@@ -7,10 +7,12 @@ use crate::db::Database;
 use crate::dedup::{compute_document_minhash_from_pages, pack_minhash};
 use crate::error::{CoreError, Result};
 use crate::extract::chunker::chunk_document;
+use crate::extract::ink_ocr::recognize_rgba_image_native;
 use crate::extract::pdf::{open_pdf_document, with_pdfium};
 use crate::extract::types::{
-    ExtractedDocument, ExtractedPage, ExtractedSpan, NormalizedRect,
+    ExtractedDocument, ExtractedPage, ExtractedSpan, InkStroke, NormalizedRect,
 };
+use crate::viewer::djvu_cache::parse_p6_ppm;
 use crate::fs::scanner::ScanControl;
 use crate::index::bm25::{Bm25Index, Bm25Passage};
 use crate::index::vector::VectorIndex;
@@ -25,8 +27,38 @@ use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const DEFAULT_PREFERRED_LANGS: &[&str] = &["eng", "ita", "fra", "deu"];
+static REGION_OCR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn detect_tesseract_cached(
+    explicit_bin: Option<&str>,
+    preferred_langs: Option<&str>,
+) -> OcrEnvironmentStatus {
+    type CacheKey = (Option<String>, Option<String>);
+    static CACHE: OnceLock<Mutex<Option<(CacheKey, Instant, OcrEnvironmentStatus)>>> =
+        OnceLock::new();
+    let key: CacheKey = (
+        explicit_bin.map(str::to_string),
+        preferred_langs.map(str::to_string),
+    );
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((cached_key, at, status)) = guard.as_ref() {
+            if cached_key == &key && at.elapsed() < Duration::from_secs(60) {
+                return status.clone();
+            }
+        }
+    }
+    let fresh = detect_tesseract(explicit_bin, preferred_langs);
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((key, Instant::now(), fresh.clone()));
+    }
+    fresh
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrEnvironmentStatus {
@@ -914,11 +946,24 @@ fn invoke_tesseract_tsv(
     lang_arg: &str,
     dpi: u32,
 ) -> Result<String> {
+    invoke_tesseract_tsv_with_psm(tesseract_bin, image_path, lang_arg, dpi, None)
+}
+
+fn invoke_tesseract_tsv_with_psm(
+    tesseract_bin: &str,
+    image_path: &Path,
+    lang_arg: &str,
+    dpi: u32,
+    psm: Option<u8>,
+) -> Result<String> {
     let mut cmd = Command::new(tesseract_bin);
     configure_background_command(&mut cmd);
     cmd.arg(image_path).arg("stdout");
     if !lang_arg.trim().is_empty() {
         cmd.arg("-l").arg(lang_arg);
+    }
+    if let Some(mode) = psm {
+        cmd.arg("--psm").arg(mode.to_string());
     }
     cmd.arg("--dpi").arg(dpi.to_string()).arg("tsv");
 
@@ -939,6 +984,663 @@ fn invoke_tesseract_tsv(
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[derive(Debug, Clone)]
+struct RegionWordBox {
+    line_key: (u32, u32, u32),
+    word_num: u32,
+    text: String,
+    bbox: NormalizedRect,
+}
+
+fn parse_tesseract_tsv_region_words(
+    tsv: &str,
+    crop_rect: NormalizedRect,
+    eff_crop_w: f32,
+    eff_crop_h: f32,
+    quiet_px: f32,
+) -> Vec<RegionWordBox> {
+    if eff_crop_w <= 1.0 || eff_crop_h <= 1.0 {
+        return Vec::new();
+    }
+    let mut words = Vec::new();
+    for (idx, line) in tsv.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if idx == 0 && cols.first().map(|s| s.trim()) == Some("level") {
+            continue;
+        }
+        if cols.len() < 12 {
+            continue;
+        }
+        let Ok(level) = cols[0].trim().parse::<u32>() else {
+            continue;
+        };
+        if level != 5 {
+            continue;
+        }
+        let conf = cols[10].trim().parse::<f32>().unwrap_or(-1.0);
+        let text = cols[11].trim();
+        if conf < 0.0 || text.is_empty() {
+            continue;
+        }
+        let block_num = cols[2].trim().parse::<u32>().unwrap_or(0);
+        let par_num = cols[3].trim().parse::<u32>().unwrap_or(0);
+        let line_num = cols[4].trim().parse::<u32>().unwrap_or(0);
+        let word_num = cols[5].trim().parse::<u32>().unwrap_or(0);
+        let left = cols[6].trim().parse::<f32>().unwrap_or(0.0);
+        let top = cols[7].trim().parse::<f32>().unwrap_or(0.0);
+        let width = cols[8].trim().parse::<f32>().unwrap_or(0.0);
+        let height = cols[9].trim().parse::<f32>().unwrap_or(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+
+        let rx0 = ((left - quiet_px) / eff_crop_w).clamp(0.0, 1.0);
+        let ry0 = ((top - quiet_px) / eff_crop_h).clamp(0.0, 1.0);
+        let rx1 = ((left + width - quiet_px) / eff_crop_w).clamp(0.0, 1.0);
+        let ry1 = ((top + height - quiet_px) / eff_crop_h).clamp(0.0, 1.0);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            continue;
+        }
+
+        words.push(RegionWordBox {
+            line_key: (block_num, par_num, line_num),
+            word_num,
+            text: text.to_string(),
+            bbox: NormalizedRect {
+                x: (crop_rect.x + rx0 * crop_rect.w).clamp(0.0, 1.0),
+                y: (crop_rect.y + ry0 * crop_rect.h).clamp(0.0, 1.0),
+                w: ((rx1 - rx0) * crop_rect.w).clamp(0.0, 1.0),
+                h: ((ry1 - ry0) * crop_rect.h).clamp(0.0, 1.0),
+            },
+        });
+    }
+    words.sort_by_key(|w| (w.line_key, w.word_num));
+    words
+}
+
+fn word_overlaps_highlighter_strokes(word: NormalizedRect, strokes: &[InkStroke]) -> bool {
+    let wx0 = word.x;
+    let wx1 = word.x + word.w;
+    let wy0 = word.y;
+    let wy1 = word.y + word.h;
+
+    for st in strokes {
+        if !st.tool.eq_ignore_ascii_case("highlighter") || st.points.is_empty() {
+            continue;
+        }
+        let half_y = (st.width_norm * 0.65).max(0.011);
+        let half_x = (st.width_norm * 0.45).max(0.008);
+        let ex0 = wx0 - half_x;
+        let ex1 = wx1 + half_x;
+        let ey0 = wy0 - half_y;
+        let ey1 = wy1 + half_y;
+
+        if st.points.len() == 1 {
+            let [px, py, _] = st.points[0];
+            if px >= ex0 && px <= ex1 && py >= ey0 && py <= ey1 {
+                return true;
+            }
+            continue;
+        }
+
+        for seg in st.points.windows(2) {
+            let [x0, y0, _] = seg[0];
+            let [x1, y1, _] = seg[1];
+            // Fast AABB reject before sampling along the segment
+            if x0.max(x1) < ex0 || x0.min(x1) > ex1 || y0.max(y1) < ey0 || y0.min(y1) > ey1 {
+                continue;
+            }
+            let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+            let steps = ((dist / 0.010).ceil() as usize).clamp(1, 128);
+            for s in 0..=steps {
+                let t = (s as f32) / (steps as f32);
+                let sx = x0 + (x1 - x0) * t;
+                let sy = y0 + (y1 - y0) * t;
+                if sx >= ex0 && sx <= ex1 && sy >= ey0 && sy <= ey1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn join_region_words(words: &[&RegionWordBox]) -> String {
+    let mut out = String::new();
+    let mut prev_line: Option<(u32, u32, u32)> = None;
+
+    for w in words {
+        let token = w.text.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str(token);
+            prev_line = Some(w.line_key);
+            continue;
+        }
+        let line_changed = prev_line != Some(w.line_key);
+        let can_dehyphenate = line_changed
+            && out.ends_with('-')
+            && out
+                .chars()
+                .rev()
+                .nth(1)
+                .is_some_and(|c| c.is_alphabetic())
+            && token
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() && c.is_alphabetic());
+
+        if can_dehyphenate {
+            out.pop();
+            out.push_str(token);
+        } else {
+            out.push(' ');
+            out.push_str(token);
+        }
+        prev_line = Some(w.line_key);
+    }
+
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn filter_words_by_highlighter_strokes(
+    words: &[RegionWordBox],
+    highlighter_strokes: &[InkStroke],
+) -> String {
+    if words.is_empty() {
+        return String::new();
+    }
+    if !highlighter_strokes.is_empty() {
+        let touched: Vec<&RegionWordBox> = words
+            .iter()
+            .filter(|w| word_overlaps_highlighter_strokes(w.bbox, highlighter_strokes))
+            .collect();
+        if !touched.is_empty() {
+            return join_region_words(&touched);
+        }
+    }
+    let all_refs: Vec<&RegionWordBox> = words.iter().collect();
+    join_region_words(&all_refs)
+}
+
+fn compute_region_crop_rect(
+    rects: &[NormalizedRect],
+    highlighter_strokes: &[InkStroke],
+) -> Option<NormalizedRect> {
+    let mut raw: Option<NormalizedRect> = None;
+
+    if !highlighter_strokes.is_empty() {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for st in highlighter_strokes {
+            if !st.tool.eq_ignore_ascii_case("highlighter") {
+                continue;
+            }
+            let pad = (st.width_norm * 0.65).clamp(0.006, 0.16);
+            for &[x, y, _] in &st.points {
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
+                min_x = min_x.min((x - pad).clamp(0.0, 1.0));
+                min_y = min_y.min((y - pad).clamp(0.0, 1.0));
+                max_x = max_x.max((x + pad).clamp(0.0, 1.0));
+                max_y = max_y.max((y + pad).clamp(0.0, 1.0));
+            }
+        }
+        if min_x.is_finite() {
+            raw = Some(NormalizedRect {
+                x: min_x,
+                y: min_y,
+                w: (max_x - min_x).max(0.01),
+                h: (max_y - min_y).max(0.01),
+            });
+        }
+    }
+
+    if raw.is_none() {
+        raw = rects
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.w.is_finite()
+                    && r.h.is_finite()
+                    && r.w > 0.0
+                    && r.h > 0.0
+            })
+            .map(|r| NormalizedRect {
+                x: r.x.clamp(0.0, 1.0),
+                y: r.y.clamp(0.0, 1.0),
+                w: r.w.clamp(0.0, 1.0),
+                h: r.h.clamp(0.0, 1.0),
+            })
+            .reduce(|a, b| a.union(&b));
+    }
+
+    let r = raw?;
+    if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() {
+        return None;
+    }
+    // Generous quiet padding around the highlight/snip so ascenders, descenders,
+    // and start/end glyphs on scanned lines are never clipped at the crop edge.
+    let pad_x = 0.016_f32;
+    let pad_y = 0.016_f32;
+    let x0 = (r.x - pad_x).clamp(0.0, 0.99);
+    let y0 = (r.y - pad_y).clamp(0.0, 0.99);
+    let x1 = (r.x + r.w + pad_x).clamp(x0 + 0.01, 1.0);
+    let y1 = (r.y + r.h + pad_y).clamp(y0 + 0.01, 1.0);
+    Some(NormalizedRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
+struct BorderedCropRgba {
+    /// Total output width including `2 * quiet_px` white border.
+    width: u32,
+    /// Total output height including `2 * quiet_px` white border.
+    height: u32,
+    /// Inner cropped content width in pixels (after optional 2x upscale).
+    inner_w: u32,
+    /// Inner cropped content height in pixels (after optional 2x upscale).
+    inner_h: u32,
+    quiet_px: u32,
+    rgba: Vec<u8>,
+}
+
+fn slice_and_border_pixels(
+    src_w: u32,
+    src_h: u32,
+    src_bytes: &[u8],
+    channels: usize,
+    crop_rect: NormalizedRect,
+) -> Option<BorderedCropRgba> {
+    if src_w == 0 || src_h == 0 || (channels != 3 && channels != 4) {
+        return None;
+    }
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(channels)?;
+    if src_bytes.len() < expected {
+        return None;
+    }
+    let x0 = ((crop_rect.x * src_w as f32).floor() as u32).min(src_w.saturating_sub(1));
+    let y0 = ((crop_rect.y * src_h as f32).floor() as u32).min(src_h.saturating_sub(1));
+    let x1 = (((crop_rect.x + crop_rect.w) * src_w as f32).ceil() as u32)
+        .clamp(x0 + 1, src_w);
+    let y1 = (((crop_rect.y + crop_rect.h) * src_h as f32).ceil() as u32)
+        .clamp(y0 + 1, src_h);
+    let raw_w = x1 - x0;
+    let raw_h = y1 - y0;
+    if raw_w < 4 || raw_h < 4 || raw_w > 8192 || raw_h > 8192 {
+        return None;
+    }
+
+    // Integer 2x upscale for tiny 1-line crops (< 96px tall) so small 8-9pt scanned fonts
+    // hit Tesseract 5's optimal ~35px cap height without blurring.
+    let scale: u32 = if raw_h < 96 && raw_w <= 1800 && raw_h <= 1200 {
+        2
+    } else {
+        1
+    };
+    let inner_w = raw_w.checked_mul(scale)?;
+    let inner_h = raw_h.checked_mul(scale)?;
+    let quiet_px: u32 = 24;
+    let out_w = inner_w.checked_add(quiet_px * 2)?;
+    let out_h = inner_h.checked_add(quiet_px * 2)?;
+    let out_bytes = (out_w as usize).checked_mul(out_h as usize)?.checked_mul(4)?;
+    let mut out = vec![255u8; out_bytes];
+
+    for dy in 0..raw_h {
+        let src_row_off = (((y0 + dy) as usize) * (src_w as usize) + (x0 as usize)) * channels;
+        for dx in 0..raw_w {
+            let sp = src_row_off + (dx as usize) * channels;
+            let px = [src_bytes[sp], src_bytes[sp + 1], src_bytes[sp + 2], 255u8];
+            for sy in 0..scale {
+                let oy = (quiet_px + dy * scale + sy) as usize;
+                for sx in 0..scale {
+                    let ox = (quiet_px + dx * scale + sx) as usize;
+                    let dp = (oy * (out_w as usize) + ox) * 4;
+                    out[dp..dp + 4].copy_from_slice(&px);
+                }
+            }
+        }
+    }
+
+    Some(BorderedCropRgba {
+        width: out_w,
+        height: out_h,
+        inner_w,
+        inner_h,
+        quiet_px,
+        rgba: out,
+    })
+}
+
+fn slice_and_border_rgba(
+    src_w: u32,
+    src_h: u32,
+    src_rgba: &[u8],
+    crop_rect: NormalizedRect,
+) -> Option<BorderedCropRgba> {
+    slice_and_border_pixels(src_w, src_h, src_rgba, 4, crop_rect)
+}
+
+fn decode_base64_minimal(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn decode_png_data_url_to_bordered_crop(data_url: &str) -> Option<BorderedCropRgba> {
+    const MAX_PNG_DIM: u32 = 8192;
+    const MAX_PNG_OUT_BYTES: usize = 64 * 1024 * 1024;
+
+    let b64 = data_url.strip_prefix("data:image/png;base64,")?;
+    let png_bytes = decode_base64_minimal(b64)?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let hdr = reader.info();
+    if hdr.width == 0 || hdr.height == 0 || hdr.width > MAX_PNG_DIM || hdr.height > MAX_PNG_DIM {
+        return None;
+    }
+    let out_size = reader.output_buffer_size()?;
+    if out_size == 0 || out_size > MAX_PNG_OUT_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; out_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let w = info.width;
+    let h = info.height;
+    let rgba_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if rgba_bytes > MAX_PNG_OUT_BYTES {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(rgba_bytes);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(raw),
+        png::ColorType::Rgb => {
+            for px in raw.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in raw.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in raw {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        _ => return None,
+    }
+    slice_and_border_rgba(
+        w,
+        h,
+        &rgba,
+        NormalizedRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+    )
+}
+
+fn render_pdf_region_crop(
+    pdf_path: &Path,
+    page_ord: u32,
+    crop_rect: NormalizedRect,
+    dpi: u32,
+    pdfium_lib_path: Option<&Path>,
+) -> Result<Option<BorderedCropRgba>> {
+    let path_owned = pdf_path.to_path_buf();
+    let idx = page_ord.saturating_sub(1) as u16;
+    with_pdfium(pdfium_lib_path, move |pdfium| {
+        let doc = open_pdf_document(pdfium, &path_owned)?;
+        let page = doc
+            .pages()
+            .get(idx)
+            .map_err(|e| CoreError::Extract(format!("PDFium region OCR p.{page_ord}: {e:?}")))?;
+        let width_pts = page.width().value.max(1.0);
+        let target_w = ((width_pts / 72.0) * (dpi as f32))
+            .round()
+            .clamp(800.0, 4800.0) as Pixels;
+        let bitmap = page
+            .render_with_config(&PdfRenderConfig::new().set_target_width(target_w))
+            .map_err(|e| {
+                CoreError::Extract(format!("PDFium region OCR raster p.{page_ord}: {e:?}"))
+            })?;
+        let bw = bitmap.width() as u32;
+        let bh = bitmap.height() as u32;
+        let rgba = bitmap.as_rgba_bytes();
+        Ok(slice_and_border_rgba(bw, bh, &rgba, crop_rect))
+    })
+}
+
+fn render_djvu_region_crop(
+    djvu_path: &Path,
+    page_ord: u32,
+    crop_rect: NormalizedRect,
+    dpi: u32,
+    ddjvu_bin: Option<&str>,
+    ocr_tmp_dir: &Path,
+) -> Result<Option<BorderedCropRgba>> {
+    use crate::extract::djvu::{
+        classify_djvu_cli_failure, configure_djvu_tool_env, prepare_cli_input_path,
+    };
+
+    let ddjvu = resolve_external_tool(ddjvu_bin, "ddjvu");
+    let prepared = prepare_cli_input_path(djvu_path)?;
+    let seq = REGION_OCR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_ppm = ocr_tmp_dir.join(format!("region_djvu_{}_{seq}.ppm", std::process::id()));
+    let _guard = TempOcrFile::new(tmp_ppm.clone());
+
+    let mut cmd = Command::new(&ddjvu);
+    configure_djvu_tool_env(&mut cmd, &ddjvu);
+    let out = cmd
+        .arg("-format=ppm")
+        .arg(format!("-page={}", page_ord.max(1)))
+        .arg(format!("-scale={dpi}"))
+        .arg(prepared.path())
+        .arg(&tmp_ppm)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| CoreError::MissingExternalTool {
+            tool: ddjvu.clone(),
+            detail: e.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(classify_djvu_cli_failure(
+            "ddjvu",
+            &ddjvu,
+            out.status,
+            &out.stderr,
+        ));
+    }
+
+    let ppm_bytes = fs::read(&tmp_ppm)?;
+    let (w, h, rgb) = parse_p6_ppm(&ppm_bytes)?;
+    Ok(slice_and_border_pixels(w, h, rgb, 3, crop_rect))
+}
+
+/// Performs fast, surgical OCR over ONLY the highlighted or snipped region of a single
+/// scanned PDF/DjVu page so notes/highlights created on scanned documents immediately receive
+/// exact searchable `quoted_text` without requiring full-document OCR first.
+///
+/// Engine order:
+/// 1. Local Tesseract TSV (`--psm 6`, with `--psm 7` single-line retry) + word-level
+///    stroke-corridor filtering for freehand highlighter sweeps (macOS, Windows, Ubuntu).
+/// 2. Built-in OS bitmap OCR fallback (Apple Vision on macOS, `Windows.Media.Ocr` on Windows)
+///    when Tesseract is not installed or produces no text on the crop.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_page_region_ocr(
+    file_path: &Path,
+    format: &str,
+    page_ord: u32,
+    rects: &[NormalizedRect],
+    highlighter_strokes: &[InkStroke],
+    fallback_image_data_url: Option<&str>,
+    cache_dir: &Path,
+    config: &AppConfig,
+) -> Result<String> {
+    let Some(crop_rect) = compute_region_crop_rect(rects, highlighter_strokes) else {
+        return Ok(String::new());
+    };
+
+    let ocr_tmp_dir = cache_dir.join("ocr_tmp");
+    fs::create_dir_all(&ocr_tmp_dir)?;
+    let dpi = config.ocr_dpi.clamp(220, 350);
+
+    let mut used_fallback_snip_image = false;
+    let rendered_crop = if file_path.is_file() {
+        match format {
+            "pdf" => render_pdf_region_crop(
+                file_path,
+                page_ord.max(1),
+                crop_rect,
+                dpi,
+                config.pdfium_lib_path.as_deref(),
+            )
+            .ok()
+            .flatten(),
+            "djvu" => render_djvu_region_crop(
+                file_path,
+                page_ord.max(1),
+                crop_rect,
+                dpi,
+                config.ddjvu_bin.as_deref(),
+                &ocr_tmp_dir,
+            )
+            .ok()
+            .flatten(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let crop = match rendered_crop {
+        Some(c) => c,
+        None => match fallback_image_data_url.and_then(decode_png_data_url_to_bordered_crop) {
+            Some(c) => {
+                used_fallback_snip_image = true;
+                c
+            }
+            None => return Ok(String::new()),
+        },
+    };
+
+    // 1. Primary: Tesseract TSV with word-level stroke filtering (cross-platform: macOS/Windows/Linux)
+    let tess = detect_tesseract_cached(
+        config.tesseract_bin.as_deref(),
+        config.ocr_languages.as_deref(),
+    );
+    if tess.available {
+        let seq = REGION_OCR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_png = ocr_tmp_dir.join(format!("region_{}_{seq}.png", std::process::id()));
+        let _guard = TempOcrFile::new(tmp_png.clone());
+
+        if write_rgba_png(&tmp_png, crop.width, crop.height, &crop.rgba).is_ok() {
+            let lang_arg = tess.selected_langs.join("+");
+            let mut words = invoke_tesseract_tsv_with_psm(
+                &tess.tesseract_path,
+                &tmp_png,
+                &lang_arg,
+                dpi,
+                Some(6),
+            )
+            .map(|tsv| {
+                parse_tesseract_tsv_region_words(
+                    &tsv,
+                    crop_rect,
+                    crop.inner_w as f32,
+                    crop.inner_h as f32,
+                    crop.quiet_px as f32,
+                )
+            })
+            .unwrap_or_default();
+
+            if words.is_empty() && crop_rect.h < 0.06 {
+                words = invoke_tesseract_tsv_with_psm(
+                    &tess.tesseract_path,
+                    &tmp_png,
+                    &lang_arg,
+                    dpi,
+                    Some(7),
+                )
+                .map(|tsv| {
+                    parse_tesseract_tsv_region_words(
+                        &tsv,
+                        crop_rect,
+                        crop.inner_w as f32,
+                        crop.inner_h as f32,
+                        crop.quiet_px as f32,
+                    )
+                })
+                .unwrap_or_default();
+            }
+
+            if !words.is_empty() {
+                let effective_strokes: &[InkStroke] = if used_fallback_snip_image {
+                    &[]
+                } else {
+                    highlighter_strokes
+                };
+                let text = filter_words_by_highlighter_strokes(&words, effective_strokes);
+                if !text.trim().is_empty() {
+                    return Ok(text);
+                }
+            }
+        }
+    }
+
+    // 2. Zero-setup OS native fallback (Apple Vision on macOS, Windows.Media.Ocr on Windows)
+    if let Ok(native_text) =
+        recognize_rgba_image_native(crop.width, crop.height, &crop.rgba, &config.ui_language)
+    {
+        let trimmed = native_text.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    Ok(String::new())
 }
 
 #[cfg(test)]
@@ -1128,5 +1830,137 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert_eq!(has_text, 1);
         assert_eq!(ocr_status, "done");
         assert_eq!(text_source, "ocr");
+    }
+
+    #[test]
+    fn highlighter_stroke_filter_keeps_only_touched_words_and_dehyphenates() {
+        let words = vec![
+            RegionWordBox {
+                line_key: (1, 1, 1),
+                word_num: 1,
+                text: "ignored".into(),
+                bbox: NormalizedRect {
+                    x: 0.10,
+                    y: 0.27,
+                    w: 0.12,
+                    h: 0.014,
+                },
+            },
+            RegionWordBox {
+                line_key: (1, 1, 1),
+                word_num: 2,
+                text: "pseudo-".into(),
+                bbox: NormalizedRect {
+                    x: 0.52,
+                    y: 0.27,
+                    w: 0.14,
+                    h: 0.014,
+                },
+            },
+            RegionWordBox {
+                line_key: (1, 1, 2),
+                word_num: 1,
+                text: "spectral".into(),
+                bbox: NormalizedRect {
+                    x: 0.52,
+                    y: 0.295,
+                    w: 0.15,
+                    h: 0.014,
+                },
+            },
+            RegionWordBox {
+                line_key: (1, 1, 2),
+                word_num: 2,
+                text: "method".into(),
+                bbox: NormalizedRect {
+                    x: 0.69,
+                    y: 0.295,
+                    w: 0.12,
+                    h: 0.014,
+                },
+            },
+            RegionWordBox {
+                line_key: (1, 1, 2),
+                word_num: 3,
+                text: "untouched".into(),
+                bbox: NormalizedRect {
+                    x: 0.86,
+                    y: 0.295,
+                    w: 0.11,
+                    h: 0.014,
+                },
+            },
+        ];
+
+        let hi_strokes = vec![InkStroke {
+            id: "h1".into(),
+            tool: "highlighter".into(),
+            color: "yellow".into(),
+            width_norm: 0.022,
+            points: vec![
+                [0.51, 0.276, 0.55],
+                [0.67, 0.276, 0.55],
+                [0.52, 0.301, 0.55],
+                [0.80, 0.301, 0.55],
+            ],
+        }];
+
+        let filtered = filter_words_by_highlighter_strokes(&words, &hi_strokes);
+        assert_eq!(filtered, "pseudospectral method");
+    }
+
+    #[test]
+    fn region_ocr_extracts_text_from_scanned_djvu_highlighter_crop() {
+        let tess = detect_tesseract(None, None);
+        if !tess.available
+            || Command::new(resolve_external_tool(None, "cjb2"))
+                .arg("--help")
+                .output()
+                .is_err()
+            || Command::new(resolve_external_tool(None, "ddjvu"))
+                .arg("--help")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pbm_path = tmp.path().join("scan_hl.pbm");
+        let djvu_path = tmp.path().join("scan_hl.djvu");
+        fs::write(&pbm_path, render_banner_pbm("MATH", 8)).unwrap();
+        let status = Command::new(resolve_external_tool(None, "cjb2"))
+            .arg(&pbm_path)
+            .arg(&djvu_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let hi_strokes = vec![InkStroke {
+            id: "h1".into(),
+            tool: "highlighter".into(),
+            color: "yellow".into(),
+            width_norm: 0.18,
+            points: vec![[0.10, 0.50, 0.55], [0.90, 0.50, 0.55]],
+        }];
+        let cfg = AppConfig {
+            ocr_languages: tess.selected_langs.first().cloned(),
+            ..Default::default()
+        };
+        let text = extract_page_region_ocr(
+            &djvu_path,
+            "djvu",
+            1,
+            &[],
+            &hi_strokes,
+            None,
+            &tmp.path().join("cache"),
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            text.to_ascii_uppercase().contains("MATH"),
+            "expected region OCR to recognize 'MATH', got: {text:?}"
+        );
     }
 }

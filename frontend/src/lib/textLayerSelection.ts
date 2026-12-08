@@ -338,6 +338,7 @@ interface IndexedLayer {
   layerEl: HTMLElement;
   rotationDeg: number;
   spans: IndexedSpan[];
+  boxes: SpanBox[];
 }
 
 interface LayerRegistration {
@@ -349,10 +350,16 @@ interface LayerRegistration {
 const activeLayers = new Map<HTMLElement, LayerRegistration>();
 const dragEndListeners = new Set<() => void>();
 let scratchMeasureCanvas: HTMLCanvasElement | null = null;
+let lastDragEndTimestamp = 0;
+
+/** Returns true immediately after a custom text-selection drag finished so duplicate bubble mouseups are skipped. */
+export function wasTextSelectionDragJustEnded(): boolean {
+  return typeof performance !== 'undefined' && performance.now() - lastDragEndTimestamp < 45;
+}
 
 /**
- * Aligns DjVu invisible text-layer spans horizontally to their exact scanned bounding box widths
- * via `transform: scaleX(...)` without forcing synchronous DOM layout/reflow.
+ * Aligns DjVu & scanned-PDF OCR invisible text-layer spans horizontally to their exact bounding
+ * box widths via `transform: scaleX(...)` without double-scaling CSS `width` or causing DOM reflow.
  */
 export function fitDjvuTextLayerSpans(layerEl: HTMLElement): void {
   const layerWidth = layerEl.clientWidth;
@@ -372,7 +379,7 @@ export function fitDjvuTextLayerSpans(layerEl: HTMLElement): void {
   for (const sp of spans) {
     const txt = sp.textContent ?? '';
     if (!txt) continue;
-    const pctWidth = parseFloat(sp.style.width || '0');
+    const pctWidth = parseFloat(sp.dataset.wPct || sp.style.width || '0');
     const fontPx = parseFloat(sp.style.fontSize || '12');
     if (!(pctWidth > 0) || !(fontPx > 0)) continue;
     const targetW = (pctWidth / 100) * layerWidth;
@@ -450,7 +457,8 @@ function buildIndexedLayer(
     cur = walker.nextNode();
   }
 
-  return { layerEl, rotationDeg, spans };
+  const boxes = spans.map((s) => s.box);
+  return { layerEl, rotationDeg, spans, boxes };
 }
 
 function getOrMeasureCharRects(
@@ -599,6 +607,7 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
   }
 
   const surfaceEl = layerEl.parentElement ?? layerEl;
+  let cancelActiveDrag: (() => void) | null = null;
 
   const onCopy = (event: ClipboardEvent) => {
     const sel = document.getSelection()?.toString();
@@ -658,7 +667,7 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
     const anchorPageY = downClientY + downSy;
 
     const anchorSpanIdx = findClosestSpanIndex(
-      originIndexed.spans.map((s) => s.box),
+      originIndexed.boxes,
       anchorPageX,
       anchorPageY,
       originIndexed.rotationDeg
@@ -725,7 +734,7 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
       const focusPageY = curClientY + sy;
 
       const focusSpanIdx = findClosestSpanIndex(
-        focusIndexed.spans.map((s) => s.box),
+        focusIndexed.boxes,
         focusPageX,
         focusPageY,
         focusIndexed.rotationDeg
@@ -843,9 +852,10 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
       }
     };
 
-    const finishDrag = (upEv: MouseEvent) => {
+    const cleanupDragListeners = () => {
       window.removeEventListener('mousemove', onWindowMouseMove, true);
       window.removeEventListener('mouseup', finishDrag, true);
+      window.removeEventListener('blur', onWindowBlur);
       if (moveRafId !== null) {
         cancelAnimationFrame(moveRafId);
         moveRafId = null;
@@ -856,8 +866,32 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
       }
       layerEl.classList.remove('selecting');
       scrollEl?.classList.remove('selecting-text');
+      if (cancelActiveDrag === abortDrag) {
+        cancelActiveDrag = null;
+      }
+    };
+
+    const abortDrag = () => {
+      const wasDragging = isDragging;
+      isDragging = false;
+      cleanupDragListeners();
+      if (wasDragging) {
+        lastDragEndTimestamp = typeof performance !== 'undefined' ? performance.now() : 0;
+        for (const cb of dragEndListeners) {
+          cb();
+        }
+      }
+    };
+
+    const onWindowBlur = () => {
+      abortDrag();
+    };
+
+    const finishDrag = (upEv: MouseEvent) => {
+      cleanupDragListeners();
 
       if (isDragging) {
+        isDragging = false;
         updateDragSelection(upEv.clientX, upEv.clientY);
         if (startedOnLink) {
           const suppressLinkClick = (clickEv: MouseEvent) => {
@@ -869,6 +903,7 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
             window.removeEventListener('click', suppressLinkClick, true);
           }, 80);
         }
+        lastDragEndTimestamp = typeof performance !== 'undefined' ? performance.now() : 0;
         for (const cb of dragEndListeners) {
           cb();
         }
@@ -878,8 +913,11 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
       }
     };
 
+    cancelActiveDrag?.();
+    cancelActiveDrag = abortDrag;
     window.addEventListener('mousemove', onWindowMouseMove, true);
     window.addEventListener('mouseup', finishDrag, true);
+    window.addEventListener('blur', onWindowBlur);
   };
 
   surfaceEl.addEventListener('mousedown', onMouseDown);
@@ -887,6 +925,8 @@ export function attachSelectableTextLayer(layerEl: HTMLElement): () => void {
   activeLayers.set(layerEl, { layerEl, surfaceEl, endDiv });
 
   return () => {
+    cancelActiveDrag?.();
+    cancelActiveDrag = null;
     surfaceEl.removeEventListener('mousedown', onMouseDown);
     layerEl.removeEventListener('copy', onCopy);
     activeLayers.delete(layerEl);

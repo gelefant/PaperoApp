@@ -616,14 +616,23 @@
     }
   }
 
+  let notesReqSeq = 0;
   async function runNotesSearch(q: string) {
+    const seq = ++notesReqSeq;
     notesLoading = true;
     try {
-      notesHits = await api.searchAnnotations(q.trim(), null);
+      const hits = await api.searchAnnotations(q.trim(), null);
+      if (seq === notesReqSeq) {
+        notesHits = hits;
+      }
     } catch {
-      notesHits = [];
+      if (seq === notesReqSeq) {
+        notesHits = [];
+      }
     } finally {
-      notesLoading = false;
+      if (seq === notesReqSeq) {
+        notesLoading = false;
+      }
     }
   }
 
@@ -646,10 +655,10 @@
     const fmt = doc?.format ?? 'pdf';
     if (hit.document_id !== null) {
       requestSelectDocument(hit.document_id, () => {
-        openInViewer(fid, title, fmt, hit.annotation.page_ord, hit.annotation.rects);
+        openInViewer(fid, title, fmt, hit.annotation.page_ord, hit.annotation.rects, [], 0, true);
       });
     } else {
-      openInViewer(fid, title, fmt, hit.annotation.page_ord, hit.annotation.rects);
+      openInViewer(fid, title, fmt, hit.annotation.page_ord, hit.annotation.rects, [], 0, true);
     }
   }
 
@@ -1274,7 +1283,15 @@
   }
 
   onMount(async () => {
-    if (detachedFileId !== null) return;
+    if (detachedFileId !== null) {
+      api
+        .getUiSettings()
+        .then((cfg) => {
+          if (!appDestroyed) settings = cfg;
+        })
+        .catch(() => {});
+      return;
+    }
     listen('papero://close-active-tab', () => {
       if (!appDestroyed) {
         closeActiveViewerTabFromShortcut();
@@ -1456,28 +1473,56 @@
     }
   }
 
+  let llmStreamSeq = 0;
   async function executeGenerateLlmAnswer() {
     const activeQ = (committedContentQuery || query).trim();
     if (!searchResults || searchResults.length === 0 || !activeQ) return;
+    const seq = ++llmStreamSeq;
     llmLoading = true;
     llmError = '';
     llmAnswer = null;
     llmStreamText = '';
+    let pendingDelta = '';
+    let deltaRaf: number | null = null;
+    const flushDelta = () => {
+      deltaRaf = null;
+      if (appDestroyed || seq !== llmStreamSeq) return;
+      if (pendingDelta) {
+        llmStreamText += pendingDelta;
+        pendingDelta = '';
+      }
+    };
     try {
       const ans = await api.generateLlmAnswerStream(activeQ, searchResults, (ev) => {
+        if (appDestroyed || seq !== llmStreamSeq) return;
         if (ev.event === 'delta') {
-          llmStreamText += ev.text;
+          pendingDelta += ev.text;
+          if (deltaRaf === null) {
+            deltaRaf = requestAnimationFrame(flushDelta);
+          }
         } else if (ev.event === 'done') {
+          if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+          flushDelta();
           llmAnswer = ev.result;
         } else if (ev.event === 'error') {
+          if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+          flushDelta();
           llmError = ev.message;
         }
       });
+      if (appDestroyed || seq !== llmStreamSeq) return;
+      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+      flushDelta();
       llmAnswer = ans;
     } catch (e) {
-      llmError = String(e);
+      if (!appDestroyed && seq === llmStreamSeq) {
+        llmError = String(e);
+      }
     } finally {
-      llmLoading = false;
+      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
+      if (!appDestroyed && seq === llmStreamSeq) {
+        llmLoading = false;
+      }
     }
   }
 

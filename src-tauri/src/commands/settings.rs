@@ -370,6 +370,16 @@ pub async fn create_backup_cmd(
     } else {
         PathBuf::from(format!("{trimmed}.papero-backup"))
     };
+    // Strictly enforce read-only source roots: refuse writing backups inside any library root
+    let st_guard = Arc::clone(&state);
+    let norm_check = normalized.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let roots = crate::commands::bibtex::load_source_root_paths(&st_guard);
+        papero_core::metadata::io::assert_path_outside_source_roots(&norm_check, &roots, "backup")
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     AppState::run_backup_and_record(&state, &normalized).await
 }
 
@@ -398,9 +408,9 @@ pub async fn restore_backup_cmd(
     src_path: String,
 ) -> Result<RestoreReport, String> {
     let _guard = state.backup_mutex.lock().await;
-    state.stop_background_activity();
     let st = Arc::clone(&state);
     let rep = tokio::task::spawn_blocking(move || {
+        st.stop_background_activity();
         stage_pending_restore(&st.paths, Path::new(&src_path)).map_err(|e| e.to_string())
     })
     .await
