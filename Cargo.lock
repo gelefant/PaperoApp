@@ -3400,7 +3400,6 @@ dependencies = [
  "walkdir",
  "windows",
  "windows-collections",
- "windows-numerics",
  "zstd",
 ]
 

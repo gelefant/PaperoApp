@@ -806,11 +806,9 @@ fn windows_ink_recognizer(
 ) -> windows::core::Result<String> {
     use windows::Foundation::Point;
     use windows::UI::Input::Inking::{
-        InkPoint, InkRecognitionTarget, InkRecognizerContainer, InkStrokeBuilder,
-        InkStrokeContainer,
+        InkRecognitionTarget, InkRecognizerContainer, InkStrokeBuilder, InkStrokeContainer,
     };
     use windows_collections::IIterable;
-    use windows_numerics::Matrix3x2;
 
     let recognizer_container = InkRecognizerContainer::new()?;
     let recognizers = recognizer_container.GetRecognizers()?;
@@ -874,38 +872,35 @@ fn windows_ink_recognizer(
 
     let builder = InkStrokeBuilder::new()?;
     let stroke_container = InkStrokeContainer::new()?;
-    let identity = Matrix3x2 {
-        M11: 1.0,
-        M12: 0.0,
-        M21: 0.0,
-        M22: 1.0,
-        M31: 0.0,
-        M32: 0.0,
-    };
 
     let mut added_any = false;
     for st in strokes {
-        let mut pts: Vec<Option<InkPoint>> = Vec::with_capacity(st.points.len());
-        for &[px, py, pressure] in &st.points {
+        let mut pts: Vec<Point> = Vec::with_capacity(st.points.len().max(2));
+        for &[px, py, _] in &st.points {
             if !px.is_finite() || !py.is_finite() {
                 continue;
             }
             let x = (px.clamp(0.0, 1.0) * aspect - min_x) * scale + pad;
             let y = (py.clamp(0.0, 1.0) - min_y) * scale + pad;
-            let p = if pressure.is_finite() {
-                pressure.clamp(0.1, 1.0)
-            } else {
-                0.5
-            };
-            if let Ok(ip) = InkPoint::CreateInkPoint(Point { X: x, Y: y }, p) {
-                pts.push(Some(ip));
-            }
+            pts.push(Point { X: x, Y: y });
         }
         if pts.is_empty() {
             continue;
         }
-        let iterable = IIterable::<InkPoint>::from(pts);
-        if let Ok(ink_stroke) = builder.CreateStrokeFromInkPoints(&iterable, identity) {
+        if pts.len() == 1 {
+            let p0 = pts[0];
+            pts.push(Point {
+                X: p0.X + 0.5,
+                Y: p0.Y,
+            });
+        }
+        // Use `IIterable<Point>` (Copy POD struct with no `Drop`) + `CreateStroke` rather than
+        // `IIterable<InkPoint>` + `CreateStrokeFromInkPoints`: `windows-collections`'s
+        // `StockIterator::GetMany` calls `clone_from_slice` onto the C++ caller's `[out]` buffer,
+        // which for ref-counted `Option<InkPoint>` drops uninitialized stack/heap pointers via
+        // `IUnknown::Release()`, causing intermittent `0xc0000005` (`STATUS_ACCESS_VIOLATION`).
+        let iterable = IIterable::<Point>::from(pts);
+        if let Ok(ink_stroke) = builder.CreateStroke(&iterable) {
             stroke_container.AddStroke(&ink_stroke)?;
             added_any = true;
         }
@@ -915,9 +910,9 @@ fn windows_ink_recognizer(
         return Ok(String::new());
     }
 
-    let results = recognizer_container
-        .RecognizeAsync(&stroke_container, InkRecognitionTarget::All)?
-        .join()?;
+    let op =
+        recognizer_container.RecognizeAsync(&stroke_container, InkRecognitionTarget::All)?;
+    let results = op.join()?;
     let count = results.Size()?;
     let mut words = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -939,6 +934,7 @@ fn windows_ink_recognizer(
             words.push(trimmed.to_string());
         }
     }
+    let _ = op.Close();
     Ok(words.join(" "))
 }
 
@@ -959,13 +955,21 @@ fn windows_media_ocr_rgba_buffer(
     height: u32,
     rgba: &[u8],
 ) -> windows::core::Result<String> {
-    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
 
-    if width == 0 || height == 0 {
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Ok(String::new());
+    };
+    if width == 0 || height == 0 || expected == 0 || rgba.len() < expected {
         return Ok(String::new());
     }
+    let rgba = &rgba[..expected];
+
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).clamp(512, 2600);
 
@@ -1005,14 +1009,20 @@ fn windows_media_ocr_rgba_buffer(
     let writer = DataWriter::new()?;
     writer.WriteBytes(&bgra)?;
     let buf = writer.DetachBuffer()?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buf,
         BitmapPixelFormat::Bgra8,
         eff_w as i32,
         eff_h as i32,
+        BitmapAlphaMode::Ignore,
     )?;
-    let result = engine.RecognizeAsync(&bitmap)?.join()?;
-    Ok(result.Text()?.to_string_lossy())
+    let op = engine.RecognizeAsync(&bitmap)?;
+    let result = op.join()?;
+    let text = result.Text()?.to_string_lossy();
+    let _ = op.Close();
+    let _ = bitmap.Close();
+    let _ = writer.Close();
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -1140,8 +1150,144 @@ mod tests {
         assert!(png_bytes.len() > 200);
     }
 
+    #[cfg(target_os = "windows")]
+    fn install_test_seh_diagnostics() {
+        use std::ffi::c_void;
+        use std::io::Write;
+        use std::sync::Once;
+
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct ExceptionRecord {
+            exception_code: u32,
+            exception_flags: u32,
+            exception_record: *mut ExceptionRecord,
+            exception_address: *mut c_void,
+            number_parameters: u32,
+            exception_information: [usize; 15],
+        }
+
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct ExceptionPointers {
+            exception_record: *mut ExceptionRecord,
+            context_record: *mut c_void,
+        }
+
+        type TopLevelExceptionFilter =
+            Option<unsafe extern "system" fn(*const ExceptionPointers) -> i32>;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetUnhandledExceptionFilter(
+                lp_top_level_exception_filter: TopLevelExceptionFilter,
+            ) -> TopLevelExceptionFilter;
+            fn GetModuleHandleExW(
+                dw_flags: u32,
+                lp_module_name: *const u16,
+                ph_module: *mut *mut c_void,
+            ) -> i32;
+            fn GetModuleFileNameW(
+                h_module: *mut c_void,
+                lp_filename: *mut u16,
+                n_size: u32,
+            ) -> u32;
+            fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+            fn WriteFile(
+                h_file: *mut c_void,
+                lp_buffer: *const u8,
+                n_number_of_bytes_to_write: u32,
+                lp_number_of_bytes_written: *mut u32,
+                lp_overlapped: *mut c_void,
+            ) -> i32;
+        }
+
+        const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+        const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+        const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+        unsafe extern "system" fn handler(info: *const ExceptionPointers) -> i32 {
+            if !info.is_null() {
+                let rec = (*info).exception_record;
+                if !rec.is_null() {
+                    let code = (*rec).exception_code;
+                    let addr = (*rec).exception_address;
+                    let access_op = if (*rec).number_parameters >= 1 {
+                        (*rec).exception_information[0]
+                    } else {
+                        0
+                    };
+                    let target_addr = if (*rec).number_parameters >= 2 {
+                        (*rec).exception_information[1]
+                    } else {
+                        0
+                    };
+                    let mut hmod: *mut c_void = std::ptr::null_mut();
+                    let mut mod_buf = [0u16; 260];
+                    let mut mod_len = 0usize;
+                    if GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                            | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        addr as *const u16,
+                        &mut hmod,
+                    ) != 0
+                        && !hmod.is_null()
+                    {
+                        let n =
+                            GetModuleFileNameW(hmod, mod_buf.as_mut_ptr(), mod_buf.len() as u32)
+                                as usize;
+                        if n > 0 && n <= mod_buf.len() {
+                            mod_len = n;
+                        }
+                    }
+                    let offset = (addr as usize).saturating_sub(hmod as usize);
+                    let mut msg = [0u8; 640];
+                    let mut cur = std::io::Cursor::new(&mut msg[..]);
+                    let _ = write!(
+                        cur,
+                        "\n[papero-core win32 SEH crash] code=0x{code:08X} addr={addr:p} offset=+0x{offset:X} op={access_op} target=0x{target_addr:X} module="
+                    );
+                    if mod_len == 0 {
+                        let _ = cur.write_all(b"<unknown>");
+                    } else {
+                        for &u in &mod_buf[..mod_len] {
+                            let b = if u < 128 { u as u8 } else { b'?' };
+                            let _ = cur.write_all(&[b]);
+                        }
+                    }
+                    let _ = cur.write_all(b"\n");
+                    let written_len = cur.position() as u32;
+                    let stderr = GetStdHandle(STD_ERROR_HANDLE);
+                    if !stderr.is_null() && stderr != (-1isize as *mut c_void) {
+                        let mut out = 0u32;
+                        let _ = WriteFile(
+                            stderr,
+                            msg.as_ptr(),
+                            written_len,
+                            &mut out,
+                            std::ptr::null_mut(),
+                        );
+                    }
+                }
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `handler` is a valid `"system"` callback with static lifetime.
+            unsafe {
+                let _ = SetUnhandledExceptionFilter(Some(handler));
+            }
+        });
+    }
+
     #[test]
     fn transcribe_ink_strokes_does_not_panic_and_handles_empty() {
+        #[cfg(target_os = "windows")]
+        install_test_seh_diagnostics();
+
         let empty = transcribe_ink_strokes(&[], 0.707, "it").unwrap();
         assert!(empty.is_empty());
 
@@ -1154,10 +1300,16 @@ mod tests {
         .unwrap();
 
         // Exercise a second call from another ephemeral thread to verify cached OS/WinRT factories
-        let second = std::thread::spawn(move || transcribe_ink_strokes(&strokes, 0.707, "en").unwrap())
-            .join()
-            .unwrap();
+        // and clean repeated `IIterable<Point>` / `InkStrokeBuilder::CreateStroke` execution.
+        let second =
+            std::thread::spawn(move || transcribe_ink_strokes(&strokes, 0.707, "en").unwrap())
+                .join()
+                .unwrap();
         let _ = second;
+
+        // Also exercise native RGBA bitmap OCR directly (Windows.Media.Ocr / Apple Vision)
+        let blank_rgba = vec![255u8; 64 * 64 * 4];
+        let _ = recognize_rgba_image_native(64, 64, &blank_rgba, "en").unwrap();
 
         #[cfg(target_os = "macos")]
         {
