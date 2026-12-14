@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tr, type Lang } from '../i18n';
+  import Icon from './Icon.svelte';
   import type {
     CollectionView,
     MscTreeNode,
@@ -9,6 +10,13 @@
     TagSummary,
     TopicClusterView,
   } from '../types';
+
+  interface QuickViewCounts {
+    all: number;
+    recent: number;
+    reading: number;
+    starred: number;
+  }
 
   interface Props {
     lang?: Lang;
@@ -28,6 +36,7 @@
     activeReadingStatus?: ReadingStatus | string | null;
     activeStarredOnly?: boolean;
     activeRecentOnly?: boolean;
+    quickViewCounts?: QuickViewCounts;
     knnBusy: boolean;
     clusteringBusy: boolean;
     onSelectMsc: (code: string | null) => void;
@@ -43,6 +52,7 @@
     onConfigureCollectionBibSync?: (col: CollectionView) => Promise<void>;
     onSyncCollectionBibNow?: (col: CollectionView) => Promise<void>;
     onOpenCollectionGraph?: (col: CollectionView) => void;
+    onOpenCatalogGraph?: () => void;
     onSaveCurrentView?: (name: string) => Promise<void>;
     onApplySavedSearch?: (view: SavedSearchView) => Promise<void>;
     onDeleteSavedSearch?: (id: number) => Promise<void>;
@@ -70,6 +80,7 @@
     activeReadingStatus = null,
     activeStarredOnly = false,
     activeRecentOnly = false,
+    quickViewCounts,
     knnBusy,
     clusteringBusy,
     onSelectMsc,
@@ -85,6 +96,7 @@
     onConfigureCollectionBibSync,
     onSyncCollectionBibNow,
     onOpenCollectionGraph,
+    onOpenCatalogGraph,
     onSaveCurrentView,
     onApplySavedSearch,
     onDeleteSavedSearch,
@@ -94,19 +106,59 @@
     onRenameCluster,
   }: Props = $props();
 
-  let expandedMsc = $state<Record<string, boolean>>({});
-  let showAllMsc = $state(false);
-  let editingClusterId = $state<number | null>(null);
-  let editingClusterLabel = $state('');
+  const SECTIONS_STORAGE_KEY = 'papero.sidebar.sections.v1';
 
-  // Collapsible sections (progressive disclosure)
-  let secOpen = $state({
+  interface SectionOpenState {
+    collections: boolean;
+    saved: boolean;
+    msc: boolean;
+    clusters: boolean;
+    tags: boolean;
+    folders: boolean;
+  }
+
+  const DEFAULT_SECTIONS: SectionOpenState = {
     collections: true,
     saved: true,
     msc: true,
     clusters: true,
     tags: true,
     folders: true,
+  };
+
+  function loadSectionState(): SectionOpenState {
+    try {
+      const raw = localStorage.getItem(SECTIONS_STORAGE_KEY);
+      if (!raw) return { ...DEFAULT_SECTIONS };
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_SECTIONS };
+      return {
+        collections: typeof parsed.collections === 'boolean' ? parsed.collections : true,
+        saved: typeof parsed.saved === 'boolean' ? parsed.saved : true,
+        msc: typeof parsed.msc === 'boolean' ? parsed.msc : true,
+        clusters: typeof parsed.clusters === 'boolean' ? parsed.clusters : true,
+        tags: typeof parsed.tags === 'boolean' ? parsed.tags : true,
+        folders: typeof parsed.folders === 'boolean' ? parsed.folders : true,
+      };
+    } catch {
+      return { ...DEFAULT_SECTIONS };
+    }
+  }
+
+  let expandedMsc = $state<Record<string, boolean>>({});
+  let showAllMsc = $state(false);
+  let editingClusterId = $state<number | null>(null);
+  let editingClusterLabel = $state('');
+
+  // Persisted collapsible sections
+  let secOpen = $state<SectionOpenState>(loadSectionState());
+
+  $effect(() => {
+    try {
+      localStorage.setItem(SECTIONS_STORAGE_KEY, JSON.stringify(secOpen));
+    } catch {
+      // Ignore private-mode / quota storage errors
+    }
   });
 
   // Collection create/rename state
@@ -114,6 +166,14 @@
   let newCollectionName = $state('');
   let editingCollectionId = $state<number | null>(null);
   let editingCollectionName = $state('');
+
+  // Collection floating context menu state
+  let colMenu = $state<{
+    col: CollectionView;
+    idx: number;
+    x: number;
+    y: number;
+  } | null>(null);
 
   // Saved search creation state
   let addingSavedView = $state(false);
@@ -133,6 +193,31 @@
   let visibleMscNodes = $derived(
     showAllMsc ? mscTree : mscTree.filter((n) => n.total_count > 0 || n.code === activeMscPrefix)
   );
+
+  function openCollectionMenu(e: MouseEvent, col: CollectionView, idx: number, fromButton = false) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (fromButton && colMenu?.col.id === col.id) {
+      colMenu = null;
+      return;
+    }
+    const menuW = 212;
+    const menuH = 260;
+    let x = e.clientX;
+    let y = e.clientY;
+    if (fromButton && e.currentTarget instanceof HTMLElement) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      x = rect.right - menuW;
+      y = rect.bottom + 4;
+    }
+    const clampedX = Math.max(8, Math.min(window.innerWidth - menuW - 8, x));
+    const clampedY = Math.max(8, Math.min(window.innerHeight - menuH - 8, y));
+    colMenu = { col, idx, x: clampedX, y: clampedY };
+  }
+
+  function closeCollectionMenu() {
+    if (colMenu) colMenu = null;
+  }
 
   function toggleMscExpand(code: string) {
     expandedMsc = { ...expandedMsc, [code]: !expandedMsc[code] };
@@ -192,6 +277,13 @@
   }
 </script>
 
+<svelte:window
+  onclick={closeCollectionMenu}
+  onkeydown={(e) => {
+    if (e.key === 'Escape') closeCollectionMenu();
+  }}
+/>
+
 {#if collapsed}
   <aside
     class="sidebar-rail"
@@ -203,16 +295,18 @@
       title={lang === 'en'
         ? 'Expand MSC classifications, topic clusters & tags sidebar'
         : 'Espandi barra classificazioni MSC, gruppi e tag'}
+      aria-label={lang === 'en' ? 'Expand sidebar' : 'Espandi barra'}
     >
-      ›
+      <Icon name="chevron-right" size={14} />
     </button>
     {#if hasAnyFilter}
       <button
         class="rail-clear"
         onclick={onClearAllFilters}
         title={lang === 'en' ? 'Clear active filters' : 'Rimuovi filtri attivi'}
+        aria-label={lang === 'en' ? 'Clear active filters' : 'Rimuovi filtri attivi'}
       >
-        ✕
+        <Icon name="x" size={13} />
       </button>
     {/if}
   </aside>
@@ -230,28 +324,45 @@
           class="icon-btn"
           onclick={onToggleCollapse}
           title={lang === 'en' ? 'Collapse sidebar' : 'Comprimi barra'}
+          aria-label={lang === 'en' ? 'Collapse sidebar' : 'Comprimi barra'}
         >
-          ‹
+          <Icon name="chevron-left" size={14} />
         </button>
       </div>
     </div>
 
-    <div class="sb-scroll">
-      <!-- Viste rapide (Recenti / In lettura / Preferiti) -->
+    <div class="sb-scroll" onscroll={closeCollectionMenu}>
+      <!-- Viste rapide (Tutti / Recenti / In lettura / Preferiti) -->
       {#if onSelectQuickView}
         <section class="sb-section">
           <div class="sec-head">
             <span class="sec-title">{tr(lang, 'quickViewsSection')}</span>
-            {#if onSaveCurrentView}
-              <button
-                type="button"
-                class="sb-icon-btn"
-                title={tr(lang, 'saveCurrentViewTip')}
-                onclick={() => (addingSavedView = !addingSavedView)}
-              >
-                +
-              </button>
-            {/if}
+            <div class="sec-actions">
+              {#if onOpenCatalogGraph && (quickViewCounts?.all ?? 0) > 0}
+                <button
+                  type="button"
+                  class="sb-icon-btn"
+                  title={lang === 'en'
+                    ? 'Generate full-catalog citation graph'
+                    : 'Genera grafo citazioni di tutto il catalogo'}
+                  aria-label={lang === 'en' ? 'Catalog citation graph' : 'Grafo citazioni catalogo'}
+                  onclick={onOpenCatalogGraph}
+                >
+                  <Icon name="graph" size={13} />
+                </button>
+              {/if}
+              {#if onSaveCurrentView}
+                <button
+                  type="button"
+                  class="sb-icon-btn"
+                  title={tr(lang, 'saveCurrentViewTip')}
+                  aria-label={tr(lang, 'saveCurrentViewTip')}
+                  onclick={() => (addingSavedView = !addingSavedView)}
+                >
+                  <Icon name="plus" size={13} />
+                </button>
+              {/if}
+            </div>
           </div>
           <div class="quick-grid">
             <button
@@ -260,7 +371,10 @@
               class:selected={!activeRecentOnly && !activeReadingStatus && !activeStarredOnly && !activeCollectionId}
               onclick={() => onSelectQuickView('all')}
             >
-              {tr(lang, 'viewAll')}
+              <span class="qv-label">{tr(lang, 'viewAll')}</span>
+              {#if quickViewCounts !== undefined}
+                <span class="qv-cnt">{quickViewCounts.all}</span>
+              {/if}
             </button>
             <button
               type="button"
@@ -268,7 +382,10 @@
               class:selected={Boolean(activeRecentOnly)}
               onclick={() => onSelectQuickView('recent')}
             >
-              {tr(lang, 'viewRecent')}
+              <span class="qv-label">{tr(lang, 'viewRecent')}</span>
+              {#if quickViewCounts !== undefined && quickViewCounts.recent > 0}
+                <span class="qv-cnt">{quickViewCounts.recent}</span>
+              {/if}
             </button>
             <button
               type="button"
@@ -276,7 +393,10 @@
               class:selected={activeReadingStatus === 'reading'}
               onclick={() => onSelectQuickView('reading')}
             >
-              {tr(lang, 'viewReading')}
+              <span class="qv-label">{tr(lang, 'viewReading')}</span>
+              {#if quickViewCounts !== undefined && quickViewCounts.reading > 0}
+                <span class="qv-cnt">{quickViewCounts.reading}</span>
+              {/if}
             </button>
             <button
               type="button"
@@ -284,7 +404,13 @@
               class:selected={Boolean(activeStarredOnly)}
               onclick={() => onSelectQuickView('starred')}
             >
-              {tr(lang, 'viewStarred')}
+              <span class="qv-label">
+                <span class="qv-star"><Icon name="star-filled" size={11} /></span>
+                {tr(lang, 'viewStarred')}
+              </span>
+              {#if quickViewCounts !== undefined && quickViewCounts.starred > 0}
+                <span class="qv-cnt">{quickViewCounts.starred}</span>
+              {/if}
             </button>
           </div>
           {#if addingSavedView}
@@ -309,7 +435,9 @@
                       title={sv.query_text || sv.name}
                       onclick={() => onApplySavedSearch?.(sv)}
                     >
-                      <span class="sv-badge">{sv.search_mode === 'content' ? '⌕' : '⛃'}</span>
+                      <span class="sv-badge">
+                        <Icon name={sv.search_mode === 'content' ? 'search' : 'database'} size={12} />
+                      </span>
                       <span class="row-text">{sv.name}</span>
                     </button>
                     {#if onDeleteSavedSearch}
@@ -317,9 +445,10 @@
                         type="button"
                         class="edit-btn"
                         title={lang === 'en' ? 'Delete saved view' : 'Elimina vista salvata'}
+                        aria-label={lang === 'en' ? 'Delete saved view' : 'Elimina vista salvata'}
                         onclick={() => onDeleteSavedSearch(sv.id)}
                       >
-                        ×
+                        <Icon name="x" size={12} />
                       </button>
                     {/if}
                   </div>
@@ -339,7 +468,7 @@
               class="sec-toggle"
               onclick={() => (secOpen.collections = !secOpen.collections)}
             >
-              <span>{secOpen.collections ? '▾' : '▸'}</span>
+              <Icon name={secOpen.collections ? 'chevron-down' : 'chevron-right'} size={12} />
               <span class="sec-title">{tr(lang, 'collectionsSection')}</span>
             </button>
             {#if onCreateCollection}
@@ -347,12 +476,13 @@
                 type="button"
                 class="sb-icon-btn"
                 title={tr(lang, 'newCollectionPlaceholder')}
+                aria-label={tr(lang, 'newCollectionPlaceholder')}
                 onclick={() => {
                   secOpen.collections = true;
                   addingCollection = !addingCollection;
                 }}
               >
-                +
+                <Icon name="plus" size={13} />
               </button>
             {/if}
           </div>
@@ -376,6 +506,7 @@
               <ul class="tree-list">
                 {#each collections as col, idx (col.id)}
                   {@const colSelected = activeCollectionId === col.id}
+                  {@const menuOpenHere = colMenu?.col.id === col.id}
                   <li>
                     {#if editingCollectionId === col.id}
                       <form
@@ -393,17 +524,12 @@
                         <button type="submit" class="mini-btn accent">OK</button>
                       </form>
                     {:else}
-                      <div class="tree-row col-row" class:selected={colSelected}>
+                      <div class="tree-row col-row" class:selected={colSelected} class:menu-open={menuOpenHere}>
                         <button
                           type="button"
                           class="row-label-btn"
                           onclick={() => onSelectCollection(colSelected ? null : col.id)}
-                          oncontextmenu={(e) => {
-                            if (onConfigureCollectionBibSync) {
-                              e.preventDefault();
-                              void onConfigureCollectionBibSync(col);
-                            }
-                          }}
+                          oncontextmenu={(e) => openCollectionMenu(e, col, idx, false)}
                           title={col.bib_sync_enabled && col.bib_sync_path
                             ? `${col.name} · Auto-Sync .bib: ${col.bib_sync_path}`
                             : col.name}
@@ -426,80 +552,20 @@
                           </button>
                         {/if}
                         <span class="cnt confirmed">{col.document_count}</span>
-                        <div class="col-hover-acts">
-                          {#if onOpenCollectionGraph && col.document_count > 0}
-                            <button
-                              type="button"
-                              class="edit-btn"
-                              title={tr(lang, 'collectionGraphTip')}
-                              onclick={(e) => {
-                                e.stopPropagation();
-                                onOpenCollectionGraph(col);
-                              }}
-                            >
-                              ☍
-                            </button>
-                          {/if}
-                          {#if onConfigureCollectionBibSync}
-                            <button
-                              type="button"
-                              class="edit-btn"
-                              title={col.bib_sync_enabled
-                                ? lang === 'en'
-                                  ? 'Change or unlink .bib file'
-                                  : 'Modifica o scollega file .bib dedicato'
-                                : lang === 'en'
-                                  ? 'Link dedicated .bib file (Auto-Sync)'
-                                  : 'Associa file .bib dedicato (Auto-Sync)'}
-                              onclick={() => void onConfigureCollectionBibSync(col)}
-                            >
-                              &#123;&#125;
-                            </button>
-                          {/if}
-                          {#if onReorderCollections && idx > 0}
-                            <button
-                              type="button"
-                              class="edit-btn"
-                              title={lang === 'en' ? 'Move up' : 'Sposta su'}
-                              onclick={() => moveCollection(idx, -1)}
-                            >
-                              ↑
-                            </button>
-                          {/if}
-                          {#if onReorderCollections && idx < collections.length - 1}
-                            <button
-                              type="button"
-                              class="edit-btn"
-                              title={lang === 'en' ? 'Move down' : 'Sposta giù'}
-                              onclick={() => moveCollection(idx, 1)}
-                            >
-                              ↓
-                            </button>
-                          {/if}
-                          {#if onRenameCollection}
-                            <button
-                              type="button"
-                              class="edit-btn"
-                              title={lang === 'en' ? 'Rename' : 'Rinomina'}
-                              onclick={() => {
-                                editingCollectionId = col.id;
-                                editingCollectionName = col.name;
-                              }}
-                            >
-                              ✎
-                            </button>
-                          {/if}
-                          {#if onDeleteCollection}
-                            <button
-                              type="button"
-                              class="edit-btn"
-                              title={lang === 'en' ? 'Delete collection' : 'Elimina collezione'}
-                              onclick={() => onDeleteCollection(col.id)}
-                            >
-                              ×
-                            </button>
-                          {/if}
-                        </div>
+                        <button
+                          type="button"
+                          class="col-more-btn"
+                          class:active={menuOpenHere}
+                          aria-haspopup="menu"
+                          aria-expanded={menuOpenHere}
+                          aria-label={lang === 'en'
+                            ? `Collection actions for ${col.name}`
+                            : `Azioni per collezione ${col.name}`}
+                          title={lang === 'en' ? 'Collection options' : 'Opzioni collezione'}
+                          onclick={(e) => openCollectionMenu(e, col, idx, true)}
+                        >
+                          <Icon name="more-horizontal" size={14} />
+                        </button>
                       </div>
                     {/if}
                   </li>
@@ -514,7 +580,7 @@
       <section class="sb-section">
         <div class="sec-head">
           <button type="button" class="sec-toggle" onclick={() => (secOpen.msc = !secOpen.msc)}>
-            <span>{secOpen.msc ? '▾' : '▸'}</span>
+            <Icon name={secOpen.msc ? 'chevron-down' : 'chevron-right'} size={12} />
             <span class="sec-title" title={tr(lang, 'mscSection')}>{tr(lang, 'mscSection')}</span>
           </button>
           <div class="sec-actions">
@@ -531,10 +597,7 @@
                   : 'Mostra tutte le 63 sezioni MSC2020'}
               aria-label={showAllMsc ? tr(lang, 'showPopulatedMsc') : tr(lang, 'showAllMsc')}
             >
-              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z" />
-                <circle cx="12" cy="12" r="2.5" />
-              </svg>
+              <Icon name="eye" size={13} />
             </button>
             <button
               class="sb-icon-btn accent"
@@ -545,95 +608,92 @@
                 : 'Proponi codici MSC tramite k-NN sugli embeddings locali'}
               aria-label={tr(lang, 'proposeKnn')}
             >
-              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m12 3 1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8z" />
-                <path d="m19 15 .9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z" />
-              </svg>
+              <Icon name="sparkles" size={13} />
             </button>
           </div>
         </div>
 
         {#if secOpen.msc}
-        {#if visibleMscNodes.length === 0}
-          <p class="empty-note">
-            {lang === 'en'
-              ? 'No MSC classes assigned yet. Click the eye icon to browse all 63 classes or edit metadata.'
-              : 'Nessuna classe MSC assegnata. Clicca “Tutte” o modifica i metadati.'}
-          </p>
-        {:else}
-          <ul class="tree-list">
-            {#each visibleMscNodes as node (node.code)}
-              {@const isSelected = activeMscPrefix === node.code}
-              {@const hasKids = node.children.length > 0}
-              {@const isOpen = !!expandedMsc[node.code]}
-              <li>
-                <div class="tree-row" class:selected={isSelected}>
-                  {#if hasKids}
-                    <button
-                      class="twist-btn"
-                      onclick={() => toggleMscExpand(node.code)}
-                      aria-label={isOpen ? 'Comprimi sottoclassi' : 'Espandi sottoclassi'}
-                    >
-                      {isOpen ? '▾' : '▸'}
-                    </button>
-                  {:else}
-                    <span class="twist-spacer"></span>
-                  {/if}
-                  <button
-                    class="row-label-btn"
-                    onclick={() => onSelectMsc(isSelected ? null : node.code)}
-                    title="{node.code} — {node.title}"
-                  >
-                    <span class="msc-code">{node.code}</span>
-                    <span class="row-text">{node.title}</span>
-                  </button>
-                  <span class="counts">
-                    {#if node.confirmed_count > 0}
-                      <span class="cnt confirmed" title={lang === 'en' ? 'Confirmed' : 'Confermati'}>
-                        {node.confirmed_count}
-                      </span>
-                    {/if}
-                    {#if node.proposed_count > 0}
-                      <span
-                        class="cnt proposed"
-                        title={lang === 'en' ? 'Proposed (pending review)' : 'Proposti da confermare'}
+          {#if visibleMscNodes.length === 0}
+            <p class="empty-note">
+              {lang === 'en'
+                ? 'No MSC classes assigned yet. Click the eye icon to browse all 63 classes or edit metadata.'
+                : 'Nessuna classe MSC assegnata. Clicca sull’occhio per sfogliarle tutte o modifica i metadati.'}
+            </p>
+          {:else}
+            <ul class="tree-list">
+              {#each visibleMscNodes as node (node.code)}
+                {@const isSelected = activeMscPrefix === node.code}
+                {@const hasKids = node.children.length > 0}
+                {@const isOpen = !!expandedMsc[node.code]}
+                <li>
+                  <div class="tree-row" class:selected={isSelected}>
+                    {#if hasKids}
+                      <button
+                        class="twist-btn"
+                        onclick={() => toggleMscExpand(node.code)}
+                        aria-label={isOpen ? 'Comprimi sottoclassi' : 'Espandi sottoclassi'}
                       >
-                        +{node.proposed_count}
-                      </span>
+                        <Icon name={isOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+                      </button>
+                    {:else}
+                      <span class="twist-spacer"></span>
                     {/if}
-                  </span>
-                </div>
+                    <button
+                      class="row-label-btn"
+                      onclick={() => onSelectMsc(isSelected ? null : node.code)}
+                      title="{node.code} — {node.title}"
+                    >
+                      <span class="msc-code">{node.code}</span>
+                      <span class="row-text">{node.title}</span>
+                    </button>
+                    <span class="counts">
+                      {#if node.confirmed_count > 0}
+                        <span class="cnt confirmed" title={lang === 'en' ? 'Confirmed' : 'Confermati'}>
+                          {node.confirmed_count}
+                        </span>
+                      {/if}
+                      {#if node.proposed_count > 0}
+                        <span
+                          class="cnt proposed"
+                          title={lang === 'en' ? 'Proposed (pending review)' : 'Proposti da confermare'}
+                        >
+                          +{node.proposed_count}
+                        </span>
+                      {/if}
+                    </span>
+                  </div>
 
-                {#if hasKids && isOpen}
-                  <ul class="tree-sublist">
-                    {#each node.children as child (child.code)}
-                      {@const childSelected = activeMscPrefix === child.code}
-                      <li>
-                        <div class="tree-row child" class:selected={childSelected}>
-                          <button
-                            class="row-label-btn"
-                            onclick={() => onSelectMsc(childSelected ? null : child.code)}
-                            title={child.code}
-                          >
-                            <span class="msc-code leaf">{child.code}</span>
-                          </button>
-                          <span class="counts">
-                            {#if child.confirmed_count > 0}
-                              <span class="cnt confirmed">{child.confirmed_count}</span>
-                            {/if}
-                            {#if child.proposed_count > 0}
-                              <span class="cnt proposed">+{child.proposed_count}</span>
-                            {/if}
-                          </span>
-                        </div>
-                      </li>
-                    {/each}
-                  </ul>
-                {/if}
-              </li>
-            {/each}
-          </ul>
-        {/if}
+                  {#if hasKids && isOpen}
+                    <ul class="tree-sublist">
+                      {#each node.children as child (child.code)}
+                        {@const childSelected = activeMscPrefix === child.code}
+                        <li>
+                          <div class="tree-row child" class:selected={childSelected}>
+                            <button
+                              class="row-label-btn"
+                              onclick={() => onSelectMsc(childSelected ? null : child.code)}
+                              title={child.code}
+                            >
+                              <span class="msc-code leaf">{child.code}</span>
+                            </button>
+                            <span class="counts">
+                              {#if child.confirmed_count > 0}
+                                <span class="cnt confirmed">{child.confirmed_count}</span>
+                              {/if}
+                              {#if child.proposed_count > 0}
+                                <span class="cnt proposed">+{child.proposed_count}</span>
+                              {/if}
+                            </span>
+                          </div>
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
         {/if}
       </section>
 
@@ -641,7 +701,7 @@
       <section class="sb-section">
         <div class="sec-head">
           <button type="button" class="sec-toggle" onclick={() => (secOpen.clusters = !secOpen.clusters)}>
-            <span>{secOpen.clusters ? '▾' : '▸'}</span>
+            <Icon name={secOpen.clusters ? 'chevron-down' : 'chevron-right'} size={12} />
             <span class="sec-title" title={tr(lang, 'clustersSection')}>{tr(lang, 'clustersSection')}</span>
           </button>
           <button
@@ -653,72 +713,71 @@
               : 'Calcola cluster tematici (k-means sferico + c-TF-IDF) sugli embeddings locali'}
             aria-label={tr(lang, 'clusterize')}
           >
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="6" r="3" />
-              <circle cx="6" cy="18" r="3" />
-              <circle cx="18" cy="18" r="3" />
-              <path d="M10.5 8.5 7.5 15.5M13.5 8.5l3 7" />
-            </svg>
+            <Icon name="cluster" size={13} />
           </button>
         </div>
 
         {#if secOpen.clusters}
-        {#if clusters.length === 0}
-          <p class="empty-note">
-            {lang === 'en'
-              ? 'No topic clusters yet. Index semantic embeddings and click Cluster.'
-              : 'Nessun gruppo generato. Indicizza gli embeddings e premi Clusterizza.'}
-          </p>
-        {:else}
-          <ul class="cluster-list">
-            {#each clusters as cl (cl.id)}
-              {@const clSelected = activeClusterId === cl.id}
-              <li class="cluster-item" class:selected={clSelected}>
-                {#if editingClusterId === cl.id}
-                  <form
-                    class="rename-row"
-                    onsubmit={(e) => {
-                      e.preventDefault();
-                      commitRename(cl.id);
-                    }}
-                  >
-                    <input
-                      type="text"
-                      bind:value={editingClusterLabel}
-                      onkeydown={(e) => {
-                        if (e.key === 'Escape') editingClusterId = null;
+          {#if clusters.length === 0}
+            <p class="empty-note">
+              {lang === 'en'
+                ? 'No topic clusters yet. Index semantic embeddings and click Cluster.'
+                : 'Nessun gruppo generato. Indicizza gli embeddings e premi Clusterizza.'}
+            </p>
+          {:else}
+            <ul class="cluster-list">
+              {#each clusters as cl (cl.id)}
+                {@const clSelected = activeClusterId === cl.id}
+                <li class="cluster-item" class:selected={clSelected}>
+                  {#if editingClusterId === cl.id}
+                    <form
+                      class="rename-row"
+                      onsubmit={(e) => {
+                        e.preventDefault();
+                        commitRename(cl.id);
                       }}
-                    />
-                    <button type="submit" class="mini-btn accent">OK</button>
-                  </form>
-                {:else}
-                  <div class="cluster-top">
-                    <button
-                      class="cluster-btn"
-                      onclick={() => onSelectCluster(clSelected ? null : cl.id)}
-                      title={cl.keywords.join(', ')}
                     >
-                      <span class="cl-label">
-                        {#if cl.is_label_locked}🔒 {/if}{cl.label}
-                      </span>
-                      <span class="cnt confirmed">{cl.document_count}</span>
-                    </button>
-                    <button
-                      class="edit-btn"
-                      onclick={() => startRename(cl)}
-                      title={lang === 'en' ? 'Rename & lock cluster label' : 'Rinomina e blocca etichetta'}
-                    >
-                      ✎
-                    </button>
-                  </div>
-                  {#if cl.keywords.length > 0}
-                    <div class="kw-row">{cl.keywords.slice(0, 4).join(' · ')}</div>
+                      <input
+                        type="text"
+                        bind:value={editingClusterLabel}
+                        onkeydown={(e) => {
+                          if (e.key === 'Escape') editingClusterId = null;
+                        }}
+                      />
+                      <button type="submit" class="mini-btn accent">OK</button>
+                    </form>
+                  {:else}
+                    <div class="cluster-top">
+                      <button
+                        class="cluster-btn"
+                        onclick={() => onSelectCluster(clSelected ? null : cl.id)}
+                        title={cl.keywords.join(', ')}
+                      >
+                        <span class="cl-label">
+                          {#if cl.is_label_locked}
+                            <span class="cl-lock"><Icon name="lock" size={11} /></span>
+                          {/if}
+                          {cl.label}
+                        </span>
+                        <span class="cnt confirmed">{cl.document_count}</span>
+                      </button>
+                      <button
+                        class="edit-btn cluster-edit"
+                        onclick={() => startRename(cl)}
+                        title={lang === 'en' ? 'Rename & lock cluster label' : 'Rinomina e blocca etichetta'}
+                        aria-label={lang === 'en' ? 'Rename & lock cluster label' : 'Rinomina e blocca etichetta'}
+                      >
+                        <Icon name="edit" size={12} />
+                      </button>
+                    </div>
+                    {#if cl.keywords.length > 0}
+                      <div class="kw-row">{cl.keywords.slice(0, 4).join(' · ')}</div>
+                    {/if}
                   {/if}
-                {/if}
-              </li>
-            {/each}
-          </ul>
-        {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
         {/if}
       </section>
 
@@ -726,28 +785,28 @@
       <section class="sb-section">
         <div class="sec-head">
           <button type="button" class="sec-toggle" onclick={() => (secOpen.tags = !secOpen.tags)}>
-            <span>{secOpen.tags ? '▾' : '▸'}</span>
+            <Icon name={secOpen.tags ? 'chevron-down' : 'chevron-right'} size={12} />
             <span class="sec-title">{tr(lang, 'tagsSection')}</span>
           </button>
         </div>
         {#if secOpen.tags}
-        {#if tags.length === 0}
-          <p class="empty-note">{lang === 'en' ? 'No tags assigned yet.' : 'Nessun tag assegnato.'}</p>
-        {:else}
-          <div class="tag-cloud">
-            {#each tags as tg (tg.id)}
-              {@const tgSelected = activeTag === tg.name}
-              <button
-                class="tag-pill"
-                class:selected={tgSelected}
-                onclick={() => onSelectTag(tgSelected ? null : tg.name)}
-              >
-                <span>#{tg.name}</span>
-                <span class="tag-cnt">{tg.document_count}</span>
-              </button>
-            {/each}
-          </div>
-        {/if}
+          {#if tags.length === 0}
+            <p class="empty-note">{lang === 'en' ? 'No tags assigned yet.' : 'Nessun tag assegnato.'}</p>
+          {:else}
+            <div class="tag-cloud">
+              {#each tags as tg (tg.id)}
+                {@const tgSelected = activeTag === tg.name}
+                <button
+                  class="tag-pill"
+                  class:selected={tgSelected}
+                  onclick={() => onSelectTag(tgSelected ? null : tg.name)}
+                >
+                  <span>#{tg.name}</span>
+                  <span class="tag-cnt">{tg.document_count}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
         {/if}
       </section>
 
@@ -755,34 +814,160 @@
       <section class="sb-section">
         <div class="sec-head">
           <button type="button" class="sec-toggle" onclick={() => (secOpen.folders = !secOpen.folders)}>
-            <span>{secOpen.folders ? '▾' : '▸'}</span>
+            <Icon name={secOpen.folders ? 'chevron-down' : 'chevron-right'} size={12} />
             <span class="sec-title">{tr(lang, 'foldersSection')}</span>
           </button>
         </div>
         {#if secOpen.folders}
-        <ul class="tree-list">
-          {#each roots as root (root.id)}
-            {@const rtSelected = activeRootId === root.id}
-            <li>
-              <div class="tree-row" class:selected={rtSelected}>
-                <span class="dot" class:online={root.is_reachable}></span>
-                <button
-                  class="row-label-btn"
-                  onclick={() => onSelectRoot(rtSelected ? null : root.id)}
-                  title={root.is_reachable
-                    ? root.root_path
-                    : `${root.root_path} — ${tr(lang, 'rootUnreachableBadge')}`}
-                >
-                  <span class="row-text">{root.label}</span>
-                </button>
-              </div>
-            </li>
-          {/each}
-        </ul>
+          <ul class="tree-list">
+            {#each roots as root (root.id)}
+              {@const rtSelected = activeRootId === root.id}
+              <li>
+                <div class="tree-row" class:selected={rtSelected}>
+                  <span class="dot" class:online={root.is_reachable}></span>
+                  <button
+                    class="row-label-btn"
+                    onclick={() => onSelectRoot(rtSelected ? null : root.id)}
+                    title={root.is_reachable
+                      ? root.root_path
+                      : `${root.root_path} — ${tr(lang, 'rootUnreachableBadge')}`}
+                  >
+                    <span class="row-text">{root.label}</span>
+                  </button>
+                </div>
+              </li>
+            {/each}
+          </ul>
         {/if}
       </section>
     </div>
   </aside>
+{/if}
+
+{#if colMenu}
+  {@const activeCol = colMenu.col}
+  {@const activeIdx = colMenu.idx}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="col-ctx-menu"
+    role="menu"
+    tabindex="-1"
+    style={`left:${colMenu.x}px; top:${colMenu.y}px;`}
+    onclick={(e) => e.stopPropagation()}
+  >
+    {#if onOpenCollectionGraph && activeCol.document_count > 0}
+      <button
+        type="button"
+        class="col-ctx-item"
+        role="menuitem"
+        onclick={() => {
+          closeCollectionMenu();
+          onOpenCollectionGraph(activeCol);
+        }}
+      >
+        <Icon name="graph" size={14} />
+        <span>{lang === 'en' ? 'Citation graph' : 'Grafo citazioni'}</span>
+      </button>
+    {/if}
+    {#if onSyncCollectionBibNow && activeCol.bib_sync_enabled && activeCol.bib_sync_path}
+      <button
+        type="button"
+        class="col-ctx-item"
+        role="menuitem"
+        onclick={() => {
+          closeCollectionMenu();
+          void onSyncCollectionBibNow(activeCol);
+        }}
+      >
+        <Icon name="refresh" size={14} />
+        <span>{lang === 'en' ? 'Sync .bib now' : 'Sincronizza .bib ora'}</span>
+      </button>
+    {/if}
+    {#if onConfigureCollectionBibSync}
+      <button
+        type="button"
+        class="col-ctx-item"
+        role="menuitem"
+        onclick={() => {
+          closeCollectionMenu();
+          void onConfigureCollectionBibSync(activeCol);
+        }}
+      >
+        <Icon name="braces" size={14} />
+        <span>
+          {activeCol.bib_sync_enabled
+            ? lang === 'en'
+              ? 'Edit / unlink .bib file…'
+              : 'Gestisci file .bib…'
+            : lang === 'en'
+              ? 'Link .bib Auto-Sync…'
+              : 'Collega file .bib…'}
+        </span>
+      </button>
+    {/if}
+    {#if (onReorderCollections && collections.length > 1) || onRenameCollection}
+      <div class="col-ctx-sep" role="separator"></div>
+    {/if}
+    {#if onReorderCollections && activeIdx > 0}
+      <button
+        type="button"
+        class="col-ctx-item"
+        role="menuitem"
+        onclick={() => {
+          closeCollectionMenu();
+          void moveCollection(activeIdx, -1);
+        }}
+      >
+        <Icon name="arrow-up" size={14} />
+        <span>{lang === 'en' ? 'Move up' : 'Sposta su'}</span>
+      </button>
+    {/if}
+    {#if onReorderCollections && activeIdx < collections.length - 1}
+      <button
+        type="button"
+        class="col-ctx-item"
+        role="menuitem"
+        onclick={() => {
+          closeCollectionMenu();
+          void moveCollection(activeIdx, 1);
+        }}
+      >
+        <Icon name="arrow-down" size={14} />
+        <span>{lang === 'en' ? 'Move down' : 'Sposta giù'}</span>
+      </button>
+    {/if}
+    {#if onRenameCollection}
+      <button
+        type="button"
+        class="col-ctx-item"
+        role="menuitem"
+        onclick={() => {
+          closeCollectionMenu();
+          editingCollectionId = activeCol.id;
+          editingCollectionName = activeCol.name;
+        }}
+      >
+        <Icon name="edit" size={14} />
+        <span>{lang === 'en' ? 'Rename' : 'Rinomina'}</span>
+      </button>
+    {/if}
+    {#if onDeleteCollection}
+      <div class="col-ctx-sep" role="separator"></div>
+      <button
+        type="button"
+        class="col-ctx-item danger"
+        role="menuitem"
+        onclick={() => {
+          closeCollectionMenu();
+          void onDeleteCollection(activeCol.id);
+        }}
+      >
+        <Icon name="trash" size={14} />
+        <span>{lang === 'en' ? 'Delete collection' : 'Elimina collezione'}</span>
+      </button>
+    {/if}
+  </div>
 {/if}
 
 <style>
@@ -795,10 +980,14 @@
     background: var(--bg-muted);
     border-right: 1px solid var(--border);
     width: 28px;
+    height: 100%;
   }
 
   .rail-btn,
   .rail-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 22px;
     height: 24px;
     border-radius: 5px;
@@ -806,14 +995,13 @@
     background: var(--bg-panel);
     color: var(--text);
     cursor: pointer;
-    font-size: 13px;
-    line-height: 1;
     padding: 0;
   }
 
   .rail-clear {
     color: var(--danger);
-    border-color: var(--danger);
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
   }
 
   .sidebar {
@@ -901,13 +1089,18 @@
     border-radius: 5px;
     border: 1px solid var(--border);
     background: var(--bg-panel);
-    color: var(--text);
+    color: var(--text-muted);
     flex-shrink: 0;
+  }
+
+  .sb-icon-btn:hover:not(:disabled) {
+    color: var(--text);
+    border-color: var(--accent);
   }
 
   .sb-icon-btn.active,
   .sb-icon-btn.accent {
-    border-color: var(--accent);
+    border-color: var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent);
   }
@@ -934,8 +1127,8 @@
   }
 
   .mini-btn.clear {
-    border-color: var(--danger);
-    background: rgba(220, 38, 38, 0.12);
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
     color: var(--danger);
   }
 
@@ -945,15 +1138,22 @@
   }
 
   .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border: 1px solid var(--border);
     background: var(--bg-panel);
-    color: var(--text);
+    color: var(--text-muted);
     border-radius: 5px;
     width: 22px;
     height: 22px;
+    padding: 0;
     cursor: pointer;
-    line-height: 1;
-    font-size: 13px;
+  }
+
+  .icon-btn:hover {
+    color: var(--text);
+    border-color: var(--accent);
   }
 
   .empty-note {
@@ -988,7 +1188,8 @@
     font-size: 12px;
   }
 
-  .tree-row:hover {
+  .tree-row:hover,
+  .tree-row.menu-open {
     background: var(--bg-muted);
   }
 
@@ -998,14 +1199,17 @@
 
   .twist-btn,
   .twist-spacer {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 14px;
+    height: 16px;
     flex-shrink: 0;
     border: none;
     background: transparent;
     padding: 0;
     cursor: pointer;
     color: var(--text-muted);
-    font-size: 11px;
   }
 
   .row-label-btn {
@@ -1015,7 +1219,7 @@
     background: transparent;
     padding: 0;
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 5px;
     text-align: left;
     cursor: pointer;
@@ -1053,29 +1257,45 @@
     font-weight: 700;
     padding: 0 5px;
     border-radius: 999px;
+    font-variant-numeric: tabular-nums;
   }
 
   .cnt.confirmed {
     background: var(--bg-muted);
-    color: var(--text);
+    color: var(--text-muted);
+  }
+
+  .tree-row.selected .cnt.confirmed,
+  .cluster-item.selected .cnt.confirmed {
+    background: var(--bg-panel);
+    color: var(--accent);
   }
 
   .cnt.proposed {
-    background: rgba(217, 119, 6, 0.16);
-    color: var(--warn);
-    border: 1px dashed var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn-text);
+    border: 1px dashed var(--warn-border);
   }
 
+  /* Lighter, refined Thematic Cluster rows (no heavy boxes) */
   .cluster-item {
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    background: var(--bg-panel);
-    padding: 5px 7px;
+    border: 1px solid transparent;
+    border-left: 2px solid var(--border-subtle);
+    border-radius: 6px;
+    background: transparent;
+    padding: 4px 6px 4px 7px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+
+  .cluster-item:hover {
+    background: var(--bg-muted);
+    border-left-color: var(--border);
   }
 
   .cluster-item.selected {
-    border-color: var(--accent);
     background: var(--accent-soft);
+    border-color: var(--accent-border);
+    border-left: 2px solid var(--accent);
   }
 
   .cluster-top {
@@ -1099,6 +1319,9 @@
   }
 
   .cl-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 11.5px;
     font-weight: 600;
     color: var(--text);
@@ -1107,17 +1330,39 @@
     text-overflow: ellipsis;
   }
 
+  .cl-lock {
+    display: inline-flex;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
   .edit-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border: none;
     background: transparent;
     cursor: pointer;
-    font-size: 11px;
     color: var(--text-muted);
-    padding: 0 3px;
+    padding: 2px;
+    border-radius: 4px;
+    flex-shrink: 0;
   }
 
   .edit-btn:hover {
     color: var(--text);
+    background: var(--bg-muted);
+  }
+
+  .cluster-edit {
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+
+  .cluster-item:hover .cluster-edit,
+  .cluster-item.selected .cluster-edit,
+  .cluster-edit:focus-visible {
+    opacity: 1;
   }
 
   .kw-row {
@@ -1156,7 +1401,7 @@
     align-items: center;
     gap: 4px;
     border: 1px solid var(--border);
-    background: var(--bg-panel);
+    background: var(--bg);
     color: var(--text);
     border-radius: 999px;
     padding: 2px 8px;
@@ -1164,15 +1409,20 @@
     cursor: pointer;
   }
 
-  .tag-pill.selected {
-    background: var(--accent);
-    color: #fff;
+  .tag-pill:hover {
     border-color: var(--accent);
+  }
+
+  .tag-pill.selected {
+    background: var(--accent-solid);
+    color: var(--accent-fg);
+    border-color: transparent;
   }
 
   .tag-cnt {
     opacity: 0.75;
     font-size: 10px;
+    font-variant-numeric: tabular-nums;
   }
 
   .dot {
@@ -1184,7 +1434,7 @@
   }
 
   .dot.online {
-    background: #16a34a;
+    background: var(--success);
   }
 
   .sec-toggle {
@@ -1199,6 +1449,10 @@
     min-width: 0;
   }
 
+  .sec-toggle:hover {
+    color: var(--text);
+  }
+
   .quick-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -1206,45 +1460,100 @@
   }
 
   .qv-pill {
-    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    border: 1px solid var(--border-subtle);
     background: var(--bg);
     color: var(--text);
     border-radius: 6px;
-    padding: 3px 6px;
+    padding: 4px 7px;
     font-size: 11px;
     font-weight: 500;
     cursor: pointer;
-    text-align: center;
+    text-align: left;
+    min-width: 0;
   }
 
   .qv-pill:hover {
     background: var(--bg-muted);
+    border-color: var(--border);
   }
 
   .qv-pill.selected {
     background: var(--accent-soft);
-    border-color: var(--accent);
+    border-color: var(--accent-border);
     color: var(--accent);
-    font-weight: 700;
+    font-weight: 600;
+  }
+
+  .qv-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .qv-star {
+    display: inline-flex;
+    color: var(--amber);
+    flex-shrink: 0;
+  }
+
+  .qv-cnt {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .qv-pill.selected .qv-cnt {
+    color: var(--accent);
   }
 
   .sv-badge {
-    font-size: 10px;
+    display: inline-flex;
+    align-items: center;
     color: var(--text-muted);
     flex-shrink: 0;
   }
 
-  .col-hover-acts {
-    display: none;
+  .col-more-btn {
+    display: inline-flex;
     align-items: center;
-    gap: 1px;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    opacity: 0;
+    flex-shrink: 0;
+    transition: opacity 0.12s, background 0.12s, color 0.12s;
   }
 
-  .col-row:hover .col-hover-acts {
-    display: inline-flex;
+  .col-row:hover .col-more-btn,
+  .col-row.selected .col-more-btn,
+  .col-row.menu-open .col-more-btn,
+  .col-more-btn:focus-visible {
+    opacity: 1;
   }
+
+  .col-more-btn:hover,
+  .col-more-btn.active {
+    background: var(--bg-panel);
+    color: var(--text);
+  }
+
   .col-bib-badge {
-    border: 1px solid var(--accent);
+    border: 1px solid var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent);
     border-radius: 4px;
@@ -1254,5 +1563,56 @@
     line-height: 1.4;
     cursor: pointer;
     flex-shrink: 0;
+  }
+
+  /* Floating context menu for collection options */
+  .col-ctx-menu {
+    position: fixed;
+    z-index: 110;
+    min-width: 196px;
+    padding: 4px;
+    border-radius: 8px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-md);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .col-ctx-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 9px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .col-ctx-item:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .col-ctx-item.danger {
+    color: var(--danger);
+  }
+
+  .col-ctx-item.danger:hover {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  .col-ctx-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 3px 4px;
   }
 </style>

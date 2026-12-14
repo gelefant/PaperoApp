@@ -3,6 +3,7 @@
   import { foldMathDiacritics } from '../inDocSearch';
   import type { FileAnnotation, NormalizedRect } from '../types';
   import MathMarkdown from './MathMarkdown.svelte';
+  import Icon from './Icon.svelte';
 
   interface Props {
     lang?: Lang;
@@ -225,26 +226,33 @@
                   class="tiny-act"
                   disabled={ocrBusyId !== null}
                   title={tr(lang, 'rerunInkOcrTip')}
+                  aria-label={tr(lang, 'rerunInkOcrTip')}
                   onclick={() => void triggerRetranscribe(a.id)}
                 >
-                  {ocrBusyId === a.id ? '…' : '↻'}
+                  {#if ocrBusyId === a.id}
+                    …
+                  {:else}
+                    <Icon name="rotate-cw" size={12} />
+                  {/if}
                 </button>
               {/if}
               <button
                 type="button"
                 class="tiny-act"
                 title={lang === 'en' ? 'Edit note' : 'Modifica nota'}
+                aria-label={lang === 'en' ? 'Edit note' : 'Modifica nota'}
                 onclick={() => startEdit(a)}
               >
-                ✎
+                <Icon name="edit" size={12} />
               </button>
               <button
                 type="button"
                 class="tiny-act danger"
                 title={lang === 'en' ? 'Delete' : 'Elimina'}
+                aria-label={lang === 'en' ? 'Delete' : 'Elimina'}
                 onclick={() => onDelete(a.id)}
               >
-                ×
+                <Icon name="x" size={12} />
               </button>
             </div>
           </div>

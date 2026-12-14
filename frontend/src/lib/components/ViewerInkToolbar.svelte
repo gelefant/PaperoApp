@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tr, type Lang } from '../i18n';
+  import Icon from './Icon.svelte';
   import type { TextNoteFontFamily } from '../types';
 
   export interface InkColorChoice {
@@ -63,14 +64,16 @@
       class:active={inkTool === 'pen'}
       onclick={() => onSelectTool('pen')}
     >
-      ✎ {tr(lang, 'inkPenTool')}
+      <Icon name="pen" size={13} />
+      <span>{tr(lang, 'inkPenTool')}</span>
     </button>
     <button
       type="button"
       class:active={inkTool === 'highlighter'}
       onclick={() => onSelectTool('highlighter')}
     >
-      🖍 {tr(lang, 'inkHighlighterTool')}
+      <Icon name="highlighter" size={13} />
+      <span>{tr(lang, 'inkHighlighterTool')}</span>
     </button>
     <button
       type="button"
@@ -78,14 +81,16 @@
       title={tr(lang, 'inkTextNoteHint')}
       onclick={() => onSelectTool('text')}
     >
-      T {tr(lang, 'inkTextNoteTool')}
+      <Icon name="type" size={13} />
+      <span>{tr(lang, 'inkTextNoteTool')}</span>
     </button>
     <button
       type="button"
       class:active={inkTool === 'eraser'}
       onclick={() => onSelectTool('eraser')}
     >
-      ⌫ {tr(lang, 'inkEraserTool')}
+      <Icon name="eraser" size={13} />
+      <span>{tr(lang, 'inkEraserTool')}</span>
     </button>
   </div>
 
@@ -204,18 +209,20 @@
     class="ink-mini-btn"
     disabled={!canUndo}
     title={tr(lang, 'inkUndoTip')}
+    aria-label={tr(lang, 'inkUndoTip')}
     onclick={onUndo}
   >
-    ↶
+    <Icon name="undo" size={13} />
   </button>
   <button
     type="button"
     class="ink-mini-btn"
     disabled={!canRedo}
     title={tr(lang, 'inkRedoTip')}
+    aria-label={tr(lang, 'inkRedoTip')}
     onclick={onRedo}
   >
-    ↷
+    <Icon name="redo" size={13} />
   </button>
   <button type="button" class="ink-close-btn" onclick={onClose}>
     {tr(lang, 'close')} (Esc)
@@ -235,9 +242,9 @@
     gap: 6px;
     padding: 5px 10px;
     border-radius: 10px;
-    background: var(--bg-panel);
-    border: 1px solid var(--accent);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+    background: var(--surface-elevated);
+    border: 1px solid var(--accent-border);
+    box-shadow: var(--shadow-md);
     font-size: 11.5px;
     max-width: calc(100% - 24px);
   }
@@ -248,6 +255,10 @@
   .ink-seg button,
   .ink-mini-btn,
   .ink-close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
     border: 1px solid var(--border);
     background: var(--bg);
     color: var(--text);
@@ -261,9 +272,9 @@
     border-radius: 999px;
   }
   .ink-seg button.active {
-    background: var(--accent);
-    color: #ffffff;
-    border-color: var(--accent);
+    background: var(--accent-solid);
+    color: var(--accent-fg);
+    border-color: transparent;
   }
   .ink-mini-btn:disabled {
     opacity: 0.4;

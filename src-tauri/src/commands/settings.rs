@@ -33,6 +33,10 @@ fn default_ocr_front_pages_setting() -> u32 {
     8
 }
 
+fn default_list_font_size() -> String {
+    "normal".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiSettingsPayload {
     pub viewer_open_in_separate_window: bool,
@@ -74,6 +78,8 @@ pub struct UiSettingsPayload {
     pub doc_score_aggregation: String,
     pub ui_language: String,
     pub ui_theme: String,
+    #[serde(default = "default_list_font_size")]
+    pub list_font_size: String,
     pub first_run_completed: bool,
     pub fs_watcher_enabled: bool,
     pub tesseract_bin: Option<String>,
@@ -160,6 +166,7 @@ pub async fn get_ui_settings(state: State<'_, Arc<AppState>>) -> Result<UiSettin
             doc_score_aggregation: cfg.doc_score_aggregation.clone(),
             ui_language: cfg.ui_language.clone(),
             ui_theme: cfg.ui_theme.clone(),
+            list_font_size: cfg.list_font_size.clone(),
             first_run_completed: cfg.first_run_completed,
             fs_watcher_enabled: cfg.fs_watcher_enabled,
             tesseract_bin: cfg.tesseract_bin.clone(),
@@ -253,6 +260,11 @@ pub async fn save_ui_settings(
             "light" => "light".to_string(),
             "dark" => "dark".to_string(),
             _ => "system".to_string(),
+        };
+        cfg.list_font_size = match settings.list_font_size.trim().to_ascii_lowercase().as_str() {
+            "compact" => "compact".to_string(),
+            "dense" => "dense".to_string(),
+            _ => "normal".to_string(),
         };
         cfg.first_run_completed = settings.first_run_completed;
         cfg.fs_watcher_enabled = settings.fs_watcher_enabled;

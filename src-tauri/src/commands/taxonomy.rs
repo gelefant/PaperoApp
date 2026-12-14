@@ -12,7 +12,9 @@ use papero_core::db::repos::collections::{
     rename_collection, reorder_collections, CollectionView, SavedSearchView,
 };
 use papero_core::extract::ocr::enqueue_ocr_for_documents;
-use papero_core::metadata::relations::{build_collection_citation_graph, CollectionCitationGraph};
+use papero_core::metadata::relations::{
+    build_catalog_citation_graph, build_collection_citation_graph, CollectionCitationGraph,
+};
 use papero_core::metadata::resolver::set_document_metadata_verified;
 use papero_core::ml::ModelProfile;
 use std::sync::Arc;
@@ -477,6 +479,22 @@ pub async fn get_collection_citation_graph_cmd(
     let inc = include_neighbors.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         build_collection_citation_graph(&db, collection_id, inc).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_catalog_citation_graph_cmd(
+    state: State<'_, Arc<AppState>>,
+    include_isolated: Option<bool>,
+    max_nodes: Option<usize>,
+) -> Result<CollectionCitationGraph, String> {
+    let db = Arc::clone(&state.db);
+    let inc = include_isolated.unwrap_or(false);
+    let cap = max_nodes.unwrap_or(300);
+    tokio::task::spawn_blocking(move || {
+        build_catalog_citation_graph(&db, inc, cap).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

@@ -3,6 +3,7 @@
   import type { CitationLinkItem, LlmProvider, ViewerTab } from '../types';
   import type { FocusedViewerPane } from '../viewerTabsState.svelte';
   import UnifiedViewer from './UnifiedViewer.svelte';
+  import Icon from './Icon.svelte';
 
   interface Props {
     lang?: Lang;
@@ -101,7 +102,9 @@
                 : `${tab.title} (${tr(lang, 'splitRightBadgeTip')})`}
             >
               {#if isSecondary}
-                <span class="split-badge" title={tr(lang, 'splitRightBadgeTip')}>◫</span>
+                <span class="split-badge" title={tr(lang, 'splitRightBadgeTip')}>
+                  <Icon name="columns" size={12} />
+                </span>
               {/if}
               <span class="tab-title-text">{tab.title}</span>
             </button>
@@ -109,9 +112,10 @@
               type="button"
               class="tab-close"
               title={tr(lang, 'closeTab')}
+              aria-label={tr(lang, 'closeTab')}
               onclick={() => onCloseTab(tab.tabId)}
             >
-              ×
+              <Icon name="x" size={12} />
             </button>
           </div>
         {/each}
@@ -215,9 +219,10 @@
                 type="button"
                 class="split-pane-close"
                 title={tr(lang, 'closeSplitPaneTip')}
+                aria-label={tr(lang, 'closeSplitPaneTip')}
                 onclick={() => onSetSplitTab?.(null)}
               >
-                ×
+                <Icon name="x" size={12} />
               </button>
             </div>
             <div class="split-pane-body">

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../api';
   import { tr, type Lang } from '../i18n';
+  import Icon from './Icon.svelte';
   import type { MissingClassicItem } from '../types';
 
   interface Props {
@@ -102,7 +103,7 @@
           </p>
         </div>
         <button type="button" class="cl-close" onclick={onClose} aria-label={tr(lang, 'close')}>
-          ✕
+          <Icon name="x" size={15} />
         </button>
       </div>
 
@@ -192,7 +193,8 @@
                           onClose();
                         }}
                       >
-                        ↳ {c.title}
+                        <Icon name="corner-down-right" size={11} />
+                        <span class="cl-citer-txt">{c.title}</span>
                       </button>
                     {/each}
                     {#if item.citing_docs.length > 4}
@@ -208,7 +210,8 @@
                       class="mini-btn accent"
                       onclick={() => void api.openExternalUrl(lookupUrlFor(item))}
                     >
-                      {lang === 'en' ? 'Open ↗' : 'Apri ↗'}
+                      <span>{lang === 'en' ? 'Open' : 'Apri'}</span>
+                      <Icon name="arrow-up-right" size={12} />
                     </button>
                   </div>
                 </div>
@@ -262,12 +265,21 @@
     line-height: 1.4;
   }
   .cl-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
     border: none;
     background: transparent;
     color: var(--text-muted);
-    font-size: 15px;
     cursor: pointer;
-    padding: 2px 6px;
+    padding: 0;
+    border-radius: 6px;
+  }
+  .cl-close:hover {
+    background: var(--bg-muted);
+    color: var(--text);
   }
   .cl-bar {
     display: flex;
@@ -294,8 +306,8 @@
     cursor: pointer;
   }
   .seg-btn.active {
-    background: var(--accent);
-    color: #fff;
+    background: var(--accent-solid);
+    color: var(--accent-fg);
   }
   .cl-count {
     font-size: 11.5px;
@@ -355,8 +367,9 @@
     flex-shrink: 0;
   }
   .cl-kind.book {
-    background: rgba(217, 119, 6, 0.14);
-    color: #b45309;
+    background: var(--book-soft);
+    color: var(--book);
+    border: 1px solid var(--book-border);
   }
   .cl-title {
     font-size: 13px;
@@ -405,6 +418,9 @@
     min-width: 0;
   }
   .cl-citer-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     border: 1px solid var(--border);
     background: var(--bg-panel);
     color: var(--text-muted);
@@ -412,10 +428,12 @@
     padding: 1px 6px;
     font-size: 10.5px;
     max-width: 200px;
+    cursor: pointer;
+  }
+  .cl-citer-txt {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    cursor: pointer;
   }
   .cl-citer-chip:hover {
     border-color: var(--accent);
@@ -432,6 +450,9 @@
     flex-shrink: 0;
   }
   .mini-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     border: 1px solid var(--border);
     background: var(--bg-panel);
     color: var(--text);

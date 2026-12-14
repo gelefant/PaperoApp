@@ -133,7 +133,10 @@ export type BibtexKeyPattern =
   | 'mr_default'
   | 'author_year'
   | 'author_year_word'
-  | 'author_lower_year';
+  | 'author_lower_year'
+  | 'authors_short_year';
+
+export type ListFontSize = 'normal' | 'compact' | 'dense';
 
 export type BibtexFormat = 'bibtex' | 'biblatex';
 
@@ -207,6 +210,7 @@ export interface UiSettingsPayload {
   doc_score_aggregation: 'max' | 'top2_mean' | string;
   ui_language: 'it' | 'en' | string;
   ui_theme: 'system' | 'light' | 'dark' | string;
+  list_font_size?: ListFontSize | string;
   first_run_completed: boolean;
   fs_watcher_enabled: boolean;
   tesseract_bin: string | null;
@@ -965,4 +969,6 @@ export interface CollectionCitationGraph {
   collection_name: string;
   nodes: CitationGraphNode[];
   edges: CitationGraphEdge[];
+  total_documents?: number;
+  truncated_nodes?: number;
 }

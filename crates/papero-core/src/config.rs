@@ -260,6 +260,8 @@ pub struct AppConfig {
     pub ui_language: String,
     /// UI theme preference (`"system"`, `"light"`, or `"dark"`).
     pub ui_theme: String,
+    /// Paper/book list typography & density (`"normal"`, `"compact"`, or `"dense"`).
+    pub list_font_size: String,
     /// Whether the 4-step First-Run Wizard has been completed or skipped.
     pub first_run_completed: bool,
     /// Whether real-time filesystem monitoring is active on enabled source folders.
@@ -306,7 +308,7 @@ pub struct AppConfig {
     pub last_backup_at: Option<i64>,
     /// Payload size in bytes of the last completed backup.
     pub last_backup_bytes: Option<u64>,
-    /// Citation key generation pattern (`mr_default` | `author_year` | `author_year_word` | `author_lower_year`).
+    /// Citation key generation pattern (`mr_default` | `author_year` | `author_year_word` | `author_lower_year` | `authors_short_year`).
     pub bibtex_key_pattern: crate::bibtex::BibtexKeyPattern,
     /// BibTeX export dialect (`bibtex` | `biblatex`).
     pub bibtex_format: crate::bibtex::BibtexFormat,
@@ -366,6 +368,7 @@ impl Default for AppConfig {
             doc_score_aggregation: "max".to_string(),
             ui_language: "it".to_string(),
             ui_theme: "system".to_string(),
+            list_font_size: "normal".to_string(),
             first_run_completed: false,
             fs_watcher_enabled: true,
             tesseract_bin: None,

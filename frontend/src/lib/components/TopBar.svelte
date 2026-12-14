@@ -2,9 +2,10 @@
   import { onDestroy } from 'svelte';
   import { APP_VERSION } from '../appVersion';
   import { tr, type Lang } from '../i18n';
+  import Icon from './Icon.svelte';
+  import PaperoLogo from './PaperoLogo.svelte';
   import type {
     DownloadProgressEvent,
-    EmbedProgressStatus,
     ExternalReaderPreset,
     MetadataSearchFilter,
     MlEnvironmentStatus,
@@ -24,11 +25,10 @@
     activeLeftView: 'library' | 'duplicates';
     pendingDuplicatesCount: number;
     scanning: boolean;
-    scanStatusText: string;
+    scanPaused?: boolean;
     totalDocsCount?: number;
     unresolvedMetaCount?: number;
     fetchingBulkMeta?: boolean;
-    embedProgress?: EmbedProgressStatus | null;
     roots: SourceRoot[];
     settings: UiSettingsPayload | null;
     mlStatus: MlEnvironmentStatus | null;
@@ -51,6 +51,7 @@
     onStatementKindGroupChange?: (group: string) => void;
     onToggleCatalog?: () => void;
     onOpenClassics?: () => void;
+    onOpenCatalogGraph?: () => void;
     onVerifiedFilterChange?: (vf: VerifiedFilter) => void;
     onSortByChange?: (sortBy: SortField) => void;
     onToggleSortDir?: () => void;
@@ -59,7 +60,6 @@
     onAddFolder: () => void;
     onRescan: () => void;
     onControlRescan: (action: 'pause' | 'resume' | 'cancel') => void;
-    onToggleEmbedPaused?: (paused: boolean) => void;
     onFetchAllMetadata?: () => void;
     onCancelBulkMetadata?: () => void;
     onExportBibtex: () => void;
@@ -80,11 +80,10 @@
     activeLeftView,
     pendingDuplicatesCount,
     scanning,
-    scanStatusText,
+    scanPaused = false,
     totalDocsCount = 0,
     unresolvedMetaCount = 0,
     fetchingBulkMeta = false,
-    embedProgress = null,
     roots,
     settings,
     mlStatus,
@@ -107,6 +106,7 @@
     onStatementKindGroupChange,
     onToggleCatalog,
     onOpenClassics,
+    onOpenCatalogGraph,
     onVerifiedFilterChange,
     onSortByChange,
     onToggleSortDir,
@@ -115,7 +115,6 @@
     onAddFolder,
     onRescan,
     onControlRescan,
-    onToggleEmbedPaused,
     onFetchAllMetadata,
     onCancelBulkMetadata,
     onExportBibtex,
@@ -128,7 +127,6 @@
     onOpenSettings,
   }: Props = $props();
 
-  let paused = $state(false);
   let showSettingsPopover = $state(false);
   let emailDraft = $state('');
   let downloadingProfile = $state<string | null>(null);
@@ -137,12 +135,6 @@
   let metaDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingFilterPatch: Partial<MetadataSearchFilter> = {};
-
-  $effect(() => {
-    if (!scanning) {
-      paused = false;
-    }
-  });
 
   const effectiveWorkCat = $derived<WorkCategory>(
     metaFilter.work_category === 'paper' || metaFilter.work_category === 'book'
@@ -241,13 +233,7 @@
 
 <header class="topbar">
   <div class="brand">
-    <svg class="brand-logo" viewBox="0 0 24 24" aria-hidden="true">
-      <polygon points="3,15 10,9 14,15" fill="#f59e0b" />
-      <polygon points="10,9 16,12 14,15" fill="#d97706" />
-      <polygon points="13,11 17,5 19,9" fill="#fbbf24" />
-      <polygon points="17,5 22,7 19,8.5" fill="#ea580c" />
-      <polygon points="6,15 17,15 13,20 4,18" fill="#fcd34d" />
-    </svg>
+    <PaperoLogo size={24} class="brand-logo" />
     <strong class="brand-name" title={`Papero v${APP_VERSION}`}>Papero</strong>
     <span class="brand-version" title={`Papero v${APP_VERSION}`}>{APP_VERSION}</span>
     <span
@@ -258,9 +244,7 @@
           ? 'No source folders configured'
           : 'Nessuna cartella sorgente configurata'}
     >
-      <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-      </svg>
+      <Icon name="folder" size={12} />
       <span>{roots.length}</span>
     </span>
   </div>
@@ -398,53 +382,6 @@
   </form>
 
   <div class="actions">
-    {#if embedProgress && embedProgress.profile_ready && (embedProgress.pending_files > 0 || embedProgress.running)}
-      <div
-        class="embed-pill"
-        class:paused={embedProgress.paused}
-        title={lang === 'en'
-          ? `Background ML embedding (${embedProgress.profile}): ${embedProgress.embedded_files}/${embedProgress.total_files} files${embedProgress.paused ? ' (paused)' : ''}`
-          : `Indicizzazione vettoriale ML (${embedProgress.profile}): ${embedProgress.embedded_files}/${embedProgress.total_files} file${embedProgress.paused ? ' (in pausa)' : ''}`}
-      >
-        <span class="embed-dot" class:paused={embedProgress.paused} aria-hidden="true"></span>
-        <span class="embed-label">
-          Embedding {embedProgress.embedded_files}/{embedProgress.total_files}
-        </span>
-        {#if onToggleEmbedPaused}
-          <button
-            type="button"
-            class="embed-ctrl-btn"
-            aria-label={embedProgress.user_paused
-              ? lang === 'en'
-                ? 'Resume ML embedding'
-                : 'Riprendi embedding ML'
-              : lang === 'en'
-                ? 'Pause ML embedding'
-                : 'Metti in pausa embedding ML'}
-            title={embedProgress.user_paused
-              ? lang === 'en'
-                ? 'Resume background ML embedding'
-                : 'Riprendi indicizzazione ML in background'
-              : lang === 'en'
-                ? 'Pause background ML embedding to save CPU/battery'
-                : 'Metti in pausa indicizzazione ML per risparmiare CPU/batteria'}
-            onclick={() => onToggleEmbedPaused(!embedProgress.user_paused)}
-          >
-            {#if embedProgress.user_paused}
-              <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true">
-                <polygon points="6,4 20,12 6,20" />
-              </svg>
-            {:else}
-              <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true">
-                <rect x="6" y="4" width="4" height="16" rx="1" />
-                <rect x="14" y="4" width="4" height="16" rx="1" />
-              </svg>
-            {/if}
-          </button>
-        {/if}
-      </div>
-    {/if}
-
     <!-- Gruppo 1: Cartelle, Scansione & Metadati -->
     <div class="btn-group">
       <button
@@ -485,14 +422,14 @@
         <button
           type="button"
           class="icon-btn"
-          data-tip={paused
+          data-tip={scanPaused
             ? lang === 'en'
               ? 'Resume scan'
               : 'Riprendi scansione'
             : lang === 'en'
               ? 'Pause scan'
               : 'Metti in pausa'}
-          aria-label={paused
+          aria-label={scanPaused
             ? lang === 'en'
               ? 'Resume scan'
               : 'Riprendi scansione'
@@ -500,19 +437,13 @@
               ? 'Pause scan'
               : 'Metti in pausa'}
           onclick={() => {
-            paused = !paused;
-            onControlRescan(paused ? 'pause' : 'resume');
+            onControlRescan(scanPaused ? 'resume' : 'pause');
           }}
         >
-          {#if paused}
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
-              <polygon points="6,4 20,12 6,20" />
-            </svg>
+          {#if scanPaused}
+            <Icon name="play" size={14} />
           {:else}
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
-              <rect x="6" y="4" width="4" height="16" rx="1" />
-              <rect x="14" y="4" width="4" height="16" rx="1" />
-            </svg>
+            <Icon name="pause" size={14} />
           {/if}
         </button>
         <button
@@ -522,9 +453,7 @@
           aria-label={lang === 'en' ? 'Cancel scan' : 'Annulla scansione'}
           onclick={() => onControlRescan('cancel')}
         >
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
-            <rect x="6" y="6" width="12" height="12" rx="2" />
-          </svg>
+          <Icon name="stop" size={14} />
         </button>
       {/if}
 
@@ -679,6 +608,21 @@
           <path d="M17.5 8h1.5M17.5 12h1.5M17.5 16h1.5" />
         </svg>
       </button>
+
+      {#if onOpenCatalogGraph}
+        <button
+          type="button"
+          class="icon-btn tip-end"
+          disabled={totalDocsCount === 0}
+          data-tip={lang === 'en'
+            ? 'Catalog citation graph (all papers & books)'
+            : 'Grafo delle citazioni di tutto il catalogo'}
+          aria-label={lang === 'en' ? 'Catalog citation graph' : 'Grafo citazioni catalogo'}
+          onclick={onOpenCatalogGraph}
+        >
+          <Icon name="graph" size={16} strokeWidth={1.8} />
+        </button>
+      {/if}
 
       {#if onOpenClassics}
         <button
@@ -836,17 +780,13 @@
         }}
       >
         {#if effectiveSortDir === 'asc'}
-          ↑
+          <Icon name="arrow-up" size={13} />
         {:else}
-          ↓
+          <Icon name="arrow-down" size={13} />
         {/if}
       </button>
     </div>
   </div>
-{/if}
-
-{#if scanStatusText}
-  <div class="scan-banner" title={scanStatusText}>{scanStatusText}</div>
 {/if}
 
 {#if showSettingsPopover && settings}
@@ -1263,11 +1203,10 @@
     white-space: nowrap;
     flex-shrink: 0;
   }
-  .brand-logo {
-    width: 22px;
-    height: 22px;
+  .brand :global(.brand-logo) {
+    width: 24px;
+    height: 24px;
     flex-shrink: 0;
-    filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.14));
   }
   .brand-name {
     font-size: 14px;
@@ -1420,63 +1359,6 @@
     flex-shrink: 0;
     white-space: nowrap;
   }
-  .embed-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 3px 6px 3px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--bg-muted);
-    font-size: 11px;
-    color: var(--text);
-    white-space: nowrap;
-  }
-  .embed-pill.paused {
-    border-color: rgba(217, 119, 6, 0.5);
-    background: rgba(245, 158, 11, 0.14);
-  }
-  .embed-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent);
-    animation: embed-pulse 1.5s ease-in-out infinite;
-    flex-shrink: 0;
-  }
-  .embed-dot.paused {
-    background: #d97706;
-    animation: none;
-  }
-  @keyframes embed-pulse {
-    0%, 100% {
-      opacity: 1;
-    }
-    50% {
-      opacity: 0.35;
-    }
-  }
-  .embed-label {
-    font-variant-numeric: tabular-nums;
-    font-weight: 500;
-  }
-  .embed-ctrl-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 20px;
-    height: 20px;
-    padding: 0;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--bg-panel);
-    color: var(--text);
-    cursor: pointer;
-  }
-  .embed-ctrl-btn:hover {
-    border-color: var(--accent);
-    color: var(--accent);
-  }
   .btn-group {
     display: inline-flex;
     align-items: center;
@@ -1511,13 +1393,13 @@
     background: var(--accent-soft);
   }
   .icon-btn.primary {
-    background: var(--accent);
-    color: #fff;
+    background: var(--accent-solid);
+    color: var(--accent-fg);
     border-color: transparent;
   }
   .icon-btn.primary:hover:not(:disabled) {
     filter: brightness(1.07);
-    background: var(--accent);
+    background: var(--accent-solid);
   }
   .icon-btn.active-toggle {
     background: var(--accent-soft);
@@ -1527,7 +1409,7 @@
   .icon-btn.danger-hover:hover:not(:disabled) {
     border-color: var(--danger);
     color: var(--danger);
-    background: rgba(220, 38, 38, 0.1);
+    background: var(--danger-soft);
   }
   .btn-badge {
     font-size: 10.5px;
@@ -1543,7 +1425,7 @@
     color: var(--accent);
   }
   .icon-btn:not(.primary) .btn-badge.warn {
-    background: rgba(217, 119, 6, 0.18);
+    background: var(--warn-soft);
     color: var(--warn);
   }
   .icon-btn[data-tip]::after {
@@ -1554,14 +1436,14 @@
     transform: translateX(-50%) translateY(-2px);
     padding: 4px 8px;
     border-radius: 6px;
-    background: #0f172a;
-    color: #f8fafc;
+    background: var(--tooltip-bg);
+    color: var(--tooltip-text);
     font-size: 11.5px;
     font-weight: 500;
     white-space: nowrap;
     pointer-events: none;
     opacity: 0;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+    box-shadow: var(--shadow-md);
     transition: opacity 0.14s ease, transform 0.14s ease;
     z-index: 90;
   }
@@ -1623,15 +1505,6 @@
     border-color: var(--accent);
     background: var(--accent-soft);
     color: var(--accent);
-  }
-  .scan-banner {
-    padding: 5px 12px;
-    font-size: 12px;
-    background: var(--accent-soft);
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .settings-popover {
     padding: 10px 12px;
@@ -1719,7 +1592,7 @@
     height: 8px;
   }
   .ml-error {
-    color: #c62828;
+    color: var(--danger);
     font-size: 12px;
   }
   .update-dot {
@@ -1729,7 +1602,7 @@
     width: 7px;
     height: 7px;
     border-radius: 999px;
-    background: #16a34a;
+    background: var(--success);
     box-shadow: 0 0 0 1.5px var(--bg-panel);
   }
 </style>

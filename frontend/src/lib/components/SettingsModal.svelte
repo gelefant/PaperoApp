@@ -23,6 +23,7 @@
     UpdateCheckResult,
   } from '../types';
   import { normalizeLang, tr } from '../i18n';
+  import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
@@ -372,6 +373,8 @@
         return 'Poincare1895Analysis';
       case 'author_lower_year':
         return 'poincare1895';
+      case 'authors_short_year':
+        return 'BruniBrunoElefante25 · BDE26';
       default:
         return 'MR1234567';
     }
@@ -413,6 +416,9 @@
   let wasOpen = false;
   $effect(() => {
     if (!open) {
+      if (wasOpen) {
+        document.documentElement.dataset.listDensity = settings.list_font_size ?? 'normal';
+      }
       wasOpen = false;
       return;
     }
@@ -756,6 +762,31 @@
                   <option value="dark">{tr(lang, 'themeDark')}</option>
                 </select>
               </label>
+              <label>
+                <span>
+                  {lang === 'en'
+                    ? 'Catalog list font size & density'
+                    : 'Grandezza font lista paper / libri'}
+                </span>
+                <select
+                  value={draft.list_font_size ?? 'normal'}
+                  onchange={(e) => {
+                    const v = (e.currentTarget as HTMLSelectElement).value;
+                    draft.list_font_size = v;
+                    document.documentElement.dataset.listDensity = v;
+                  }}
+                >
+                  <option value="normal">
+                    {lang === 'en' ? 'Normal (default)' : 'Normale (predefinita)'}
+                  </option>
+                  <option value="compact">
+                    {lang === 'en' ? 'Compact — smaller font, more titles' : 'Compatta — font ridotto, più titoli visibili'}
+                  </option>
+                  <option value="dense">
+                    {lang === 'en' ? 'Dense — maximum titles per screen' : 'Ultra-compatta — massima densità di titoli'}
+                  </option>
+                </select>
+              </label>
               <label class="check">
                 <input type="checkbox" bind:checked={draft.viewer_open_in_separate_window} />
                 <span>
@@ -946,8 +977,8 @@
                         />
                         <span>{lang === 'en' ? 'Exclude cloud LLM' : 'Escludi da LLM cloud'}</span>
                       </label>
-                      <button type="button" class="danger-btn" onclick={() => onDeleteRoot(root.id)}>
-                        ✕
+                      <button type="button" class="danger-btn" aria-label={lang === 'en' ? 'Remove folder' : 'Rimuovi cartella'} onclick={() => onDeleteRoot(root.id)}>
+                        <Icon name="x" size={13} />
                       </button>
                     </div>
                   </li>
@@ -1293,6 +1324,11 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                     >
                       <option value="mr_default">{lang === 'en' ? 'MR (default)' : 'MR (predefinito)'}</option>
                       <option value="author_year">{lang === 'en' ? 'AuthorYear' : 'CognomeAnno'}</option>
+                      <option value="authors_short_year">
+                        {lang === 'en'
+                          ? 'Surnames/Initials + 2-digit Year (1–2 full / 3+ initials)'
+                          : 'CognomeAnno breve (1–2 cognomi / 3+ iniziali, 2 cifre)'}
+                      </option>
                       <option value="author_year_word">{lang === 'en' ? 'AuthorYearWord' : 'CognomeAnnoParola'}</option>
                       <option value="author_lower_year">{lang === 'en' ? 'authoryear' : 'cognomeanno'}</option>
                     </select>
@@ -1312,7 +1348,15 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                 </div>
                 <div class="sub-hdr">
                   {lang === 'en' ? 'Key example:' : 'Esempio chiave:'}
-                  <code class="mono">\cite{'{'}{citeKeyPreview(draft.bibtex_key_pattern)}{'}'}</code>
+                  {#if draft.bibtex_key_pattern === 'authors_short_year'}
+                    <code class="mono">\cite{'{'}BruniBrunoElefante25{'}'}</code>
+                    <span class="hint-inline">({lang === 'en' ? '1–2 authors' : '1–2 autori'})</span>
+                    ·
+                    <code class="mono">\cite{'{'}BDE26{'}'}</code>
+                    <span class="hint-inline">({lang === 'en' ? '3+ authors' : '3+ autori'})</span>
+                  {:else}
+                    <code class="mono">\cite{'{'}{citeKeyPreview(draft.bibtex_key_pattern)}{'}'}</code>
+                  {/if}
                 </div>
                 <label class="check">
                   <input
@@ -1349,12 +1393,13 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                     </button>
                     <button
                       type="button"
+                      aria-label={lang === 'en' ? 'Clear .bib path' : 'Rimuovi percorso .bib'}
                       onclick={() => {
                         draft.bibtex_auto_sync_path = null;
                         draft.bibtex_auto_sync_enabled = false;
                       }}
                     >
-                      ✕
+                      <Icon name="x" size={13} />
                     </button>
                   {/if}
                 </div>
@@ -1382,7 +1427,8 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                   onclick={resetSourcePriority}
                   title={lang === 'en' ? 'Restore default source order' : 'Ripristina ordine predefinito'}
                 >
-                  ↺ {lang === 'en' ? 'Default' : 'Predefinito'}
+                  <Icon name="rotate-ccw" size={13} />
+                  <span>{lang === 'en' ? 'Default' : 'Predefinito'}</span>
                 </button>
               </div>
 
@@ -1412,7 +1458,9 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                         dragOverIdx = null;
                       }}
                     >
-                      <span class="drag-grip" title={lang === 'en' ? 'Drag to reorder' : 'Trascina per riordinare'}>⋮⋮</span>
+                      <span class="drag-grip" title={lang === 'en' ? 'Drag to reorder' : 'Trascina per riordinare'}>
+                        <Icon name="grip-vertical" size={14} />
+                      </span>
                       <span class="prio-rank">#{idx + 1}</span>
 
                       <div class="prio-main">
@@ -1453,7 +1501,7 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                           title={lang === 'en' ? 'Move to #1' : 'Porta al 1° posto'}
                           aria-label={lang === 'en' ? 'Move to top' : 'Porta al primo posto'}
                         >
-                          ⇈
+                          <Icon name="chevrons-up" size={13} />
                         </button>
                         <button
                           type="button"
@@ -1463,7 +1511,7 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                           title={lang === 'en' ? 'Move up' : 'Alza priorità'}
                           aria-label={lang === 'en' ? 'Move up' : 'Alza priorità'}
                         >
-                          ↑
+                          <Icon name="arrow-up" size={13} />
                         </button>
                         <button
                           type="button"
@@ -1473,7 +1521,7 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                           title={lang === 'en' ? 'Move down' : 'Abbassa priorità'}
                           aria-label={lang === 'en' ? 'Move down' : 'Abbassa priorità'}
                         >
-                          ↓
+                          <Icon name="arrow-down" size={13} />
                         </button>
                       </div>
                     </li>
@@ -1770,8 +1818,8 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                   <strong>
                     {lang === 'en' ? 'Local Storage Health & Maintenance' : 'Salute & Manutenzione locale'}
                   </strong>
-                  <button type="button" disabled={maintBusy} onclick={refreshStorageHealth}>
-                    ↻
+                  <button type="button" disabled={maintBusy} aria-label={lang === 'en' ? 'Refresh storage health' : 'Aggiorna salute archivio'} onclick={refreshStorageHealth}>
+                    <Icon name="rotate-cw" size={13} />
                   </button>
                 </div>
                 {#if storageHealth}
@@ -2074,7 +2122,7 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
   .badge-ok {
     font-size: 11px;
     font-weight: 600;
-    color: #16a34a;
+    color: var(--success);
   }
   .badge-warn {
     font-size: 11px;
@@ -2185,10 +2233,17 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
     line-height: 1.4;
   }
   .prio-reset-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     white-space: nowrap;
     font-size: 11px;
     padding: 3px 8px;
     flex-shrink: 0;
+  }
+  .hint-inline {
+    color: var(--text-muted);
+    font-size: 11px;
   }
   .prio-list {
     list-style: none;

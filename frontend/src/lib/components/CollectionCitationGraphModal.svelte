@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api } from '../api';
   import { tr, type Lang } from '../i18n';
+  import Icon from './Icon.svelte';
   import type {
     CitationGraphEdge,
     CitationGraphNode,
@@ -10,7 +11,8 @@
 
   interface Props {
     lang?: Lang;
-    collectionId: number;
+    /** `null` loads the citation graph across the entire catalog of books & papers. */
+    collectionId: number | null;
     collectionName?: string;
     onClose: () => void;
     onOpenDocument: (fileId: number, documentId: number, split?: boolean) => void;
@@ -24,6 +26,8 @@
     onOpenDocument,
   }: Props = $props();
 
+  const isCatalogMode = $derived(collectionId === null);
+
   interface LayoutNode extends CitationGraphNode {
     x: number;
     y: number;
@@ -31,15 +35,18 @@
     shortLabel: string;
   }
 
-  const CANVAS_W = 960;
-  const CANVAS_H = 540;
   const PAD_X = 76;
   const PAD_TOP = 54;
   const PAD_BOT = 64;
 
+  let canvasW = $state(960);
+  let canvasH = $state(540);
+
   let loading = $state(true);
   let errorMsg = $state<string | null>(null);
   let includeNeighbors = $state(false);
+  let includeIsolated = $state(false);
+  let workFilter = $state<'all' | 'paper' | 'book'>('all');
   let graph = $state<CollectionCitationGraph | null>(null);
   let layoutNodes = $state<LayoutNode[]>([]);
   let yearTicks = $state<Array<{ year: number; x: number }>>([]);
@@ -71,14 +78,22 @@
     return node.year ? `${clipped} '${String(node.year).slice(-2)}` : clipped;
   }
 
-  function computeLayout(g: CollectionCitationGraph): {
+  function computeLayout(
+    rawNodes: CitationGraphNode[],
+    rawEdges: CitationGraphEdge[]
+  ): {
     nodes: LayoutNode[];
     ticks: Array<{ year: number; x: number }>;
+    w: number;
+    h: number;
   } {
-    const raw = g.nodes;
-    if (raw.length === 0) return { nodes: [], ticks: [] };
+    if (rawNodes.length === 0) return { nodes: [], ticks: [], w: 960, h: 540 };
 
-    const years = raw
+    const extra = Math.max(0, rawNodes.length - 36);
+    const w = Math.min(2000, Math.round(960 + extra * 5.2));
+    const h = Math.min(1200, Math.round(540 + extra * 3.1));
+
+    const years = rawNodes
       .map((n) => n.year)
       .filter((y): y is number => typeof y === 'number' && y >= 1600 && y <= 2100);
     const hasYears = years.length >= 2;
@@ -86,11 +101,10 @@
     const maxY = hasYears ? Math.max(...years) : 2025;
     const spanY = Math.max(1, maxY - minY);
 
-    const usableW = CANVAS_W - PAD_X * 2;
-    const usableH = CANVAS_H - PAD_TOP - PAD_BOT;
+    const usableW = w - PAD_X * 2;
+    const usableH = h - PAD_TOP - PAD_BOT;
 
-    // Deterministic seeded Y distribution by index
-    const nodes: LayoutNode[] = raw.map((n, idx) => {
+    const nodes: LayoutNode[] = rawNodes.map((n, idx) => {
       const r = Math.min(20, 8 + Math.sqrt(Math.max(0, n.in_degree)) * 3.4);
       let x: number;
       if (hasYears && typeof n.year === 'number' && n.year >= 1600 && n.year <= 2100) {
@@ -99,11 +113,10 @@
       } else if (hasYears) {
         x = PAD_X + usableW * 0.96;
       } else {
-        const cols = Math.max(2, Math.ceil(Math.sqrt(raw.length * 1.5)));
+        const cols = Math.max(2, Math.ceil(Math.sqrt(rawNodes.length * 1.5)));
         const col = idx % cols;
         x = PAD_X + (cols > 1 ? (col / (cols - 1)) * usableW : usableW / 2);
       }
-      // Golden-ratio vertical spread inside canvas so initial placement is uncluttered
       const fracY = ((idx * 0.6180339887) % 1 + 1) % 1;
       const y = PAD_TOP + 24 + fracY * (usableH - 48);
       return {
@@ -121,10 +134,9 @@
     const targetX = new Map<number, number>();
     for (const n of nodes) targetX.set(n.document_id, n.x);
 
-    // Lightweight deterministic force & collision relaxation (vertical edge attraction + node repulsion)
-    const iterations = Math.min(120, Math.max(40, Math.floor(4000 / Math.max(1, nodes.length))));
+    const iterations = Math.min(110, Math.max(28, Math.floor(3800 / Math.max(1, nodes.length))));
+    const padGap = nodes.length > 100 ? 26 : 34;
     for (let it = 0; it < iterations; it++) {
-      // 1. Repulsion between close nodes
       for (let i = 0; i < nodes.length; i++) {
         for (let j = i + 1; j < nodes.length; j++) {
           const a = nodes[i];
@@ -132,7 +144,7 @@
           const dx = b.x - a.x;
           const dy = b.y - a.y;
           const distSq = dx * dx + dy * dy + 0.01;
-          const minDist = a.r + b.r + 34;
+          const minDist = a.r + b.r + padGap;
           if (distSq < minDist * minDist) {
             const dist = Math.sqrt(distSq);
             const push = (minDist - dist) * 0.36;
@@ -147,8 +159,7 @@
         }
       }
 
-      // 2. Soft edge spring (mainly aligns Y vertically while preserving chronological X)
-      for (const e of g.edges) {
+      for (const e of rawEdges) {
         const s = byId.get(e.source_doc_id);
         const t = byId.get(e.target_doc_id);
         if (!s || !t) continue;
@@ -165,20 +176,19 @@
         }
       }
 
-      // 3. Gently pull X back toward publication-year column & clamp inside viewport
       for (const n of nodes) {
         if (hasYears) {
           const tx = targetX.get(n.document_id) ?? n.x;
           n.x += (tx - n.x) * 0.14;
         }
-        n.x = Math.max(PAD_X - 24, Math.min(CANVAS_W - PAD_X + 24, n.x));
-        n.y = Math.max(PAD_TOP + 10, Math.min(CANVAS_H - PAD_BOT - 12, n.y));
+        n.x = Math.max(PAD_X - 24, Math.min(w - PAD_X + 24, n.x));
+        n.y = Math.max(PAD_TOP + 10, Math.min(h - PAD_BOT - 12, n.y));
       }
     }
 
     const ticks: Array<{ year: number; x: number }> = [];
     if (hasYears && maxY > minY) {
-      const tickCount = Math.min(6, maxY - minY + 1);
+      const tickCount = Math.min(8, maxY - minY + 1);
       for (let i = 0; i < tickCount; i++) {
         const yVal = Math.round(minY + (spanY * i) / Math.max(1, tickCount - 1));
         if (!ticks.some((t) => t.year === yVal)) {
@@ -188,7 +198,31 @@
       }
     }
 
-    return { nodes, ticks };
+    return { nodes, ticks, w, h };
+  }
+
+  function applyWorkFilterAndLayout(g: CollectionCitationGraph, wf: 'all' | 'paper' | 'book') {
+    const filteredNodes =
+      wf === 'all'
+        ? g.nodes
+        : wf === 'book'
+          ? g.nodes.filter((n) => n.work_type === 'book')
+          : g.nodes.filter((n) => n.work_type !== 'book');
+    const kept = new Set(filteredNodes.map((n) => n.document_id));
+    const filteredEdges = g.edges.filter(
+      (e) => kept.has(e.source_doc_id) && kept.has(e.target_doc_id)
+    );
+    const computed = computeLayout(filteredNodes, filteredEdges);
+    canvasW = computed.w;
+    canvasH = computed.h;
+    layoutNodes = computed.nodes;
+    yearTicks = computed.ticks;
+    if (selectedId !== null && !kept.has(selectedId)) {
+      selectedId = null;
+    }
+    scale = 1;
+    panX = 0;
+    panY = 0;
   }
 
   let graphReqSeq = 0;
@@ -197,16 +231,14 @@
     loading = true;
     errorMsg = null;
     try {
-      const res = await api.getCollectionCitationGraph(collectionId, includeNeighbors);
+      const res =
+        collectionId !== null
+          ? await api.getCollectionCitationGraph(collectionId, includeNeighbors)
+          : await api.getCatalogCitationGraph(includeIsolated, 300);
       if (seq !== graphReqSeq) return;
       graph = res;
-      const computed = computeLayout(res);
-      layoutNodes = computed.nodes;
-      yearTicks = computed.ticks;
       selectedId = null;
-      scale = 1;
-      panX = 0;
-      panY = 0;
+      applyWorkFilterAndLayout(res, workFilter);
     } catch (e) {
       if (seq === graphReqSeq) {
         errorMsg = String(e);
@@ -228,14 +260,25 @@
     return m;
   });
 
+  const visibleEdges = $derived.by(() => {
+    if (!graph) return [] as CitationGraphEdge[];
+    return graph.edges.filter(
+      (e) => nodeMap.has(e.source_doc_id) && nodeMap.has(e.target_doc_id)
+    );
+  });
+
+  const hasBooksInGraph = $derived(
+    Boolean(graph?.nodes.some((n) => n.work_type === 'book'))
+  );
+
   const activeFocusId = $derived(hoveredId ?? selectedId);
 
   const neighborSets = $derived.by(() => {
     const cites = new Set<number>();
     const citedBy = new Set<number>();
     const focus = activeFocusId;
-    if (focus !== null && graph) {
-      for (const e of graph.edges) {
+    if (focus !== null) {
+      for (const e of visibleEdges) {
         if (e.source_doc_id === focus) cites.add(e.target_doc_id);
         if (e.target_doc_id === focus) citedBy.add(e.source_doc_id);
       }
@@ -245,9 +288,9 @@
 
   const matchedSearchIds = $derived.by(() => {
     const q = searchFilter.trim().toLowerCase();
-    if (!q || !graph) return null;
+    if (!q) return null;
     const set = new Set<number>();
-    for (const n of graph.nodes) {
+    for (const n of layoutNodes) {
       const hay = `${n.title} ${n.authors_summary} ${n.year ?? ''}`.toLowerCase();
       if (hay.includes(q)) set.add(n.document_id);
     }
@@ -270,7 +313,6 @@
     const sy = s.y + uy * (s.r + 2);
     const tx = t.x - ux * (t.r + 7);
     const ty = t.y - uy * (t.r + 7);
-    // Gentle quadratic curve perpendicular offset to avoid overlapping bidirectional edges
     const curve = Math.min(28, dist * 0.14);
     const mx = (sx + tx) / 2 - uy * curve;
     const my = (sy + ty) / 2 + ux * curve;
@@ -280,13 +322,11 @@
   function clientToSvg(clientX: number, clientY: number): { x: number; y: number } {
     if (!svgEl) return { x: 0, y: 0 };
     const rect = svgEl.getBoundingClientRect();
-    const vbW = CANVAS_W / scale;
-    const vbH = CANVAS_H / scale;
-    const vbX = panX;
-    const vbY = panY;
+    const vbW = canvasW / scale;
+    const vbH = canvasH / scale;
     const rx = (clientX - rect.left) / Math.max(1, rect.width);
     const ry = (clientY - rect.top) / Math.max(1, rect.height);
-    return { x: vbX + rx * vbW, y: vbY + ry * vbH };
+    return { x: panX + rx * vbW, y: panY + ry * vbH };
   }
 
   function startNodeDrag(e: PointerEvent, node: LayoutNode) {
@@ -324,8 +364,8 @@
       const rect = svgEl.getBoundingClientRect();
       const dxPx = e.clientX - panStartClient.x;
       const dyPx = e.clientY - panStartClient.y;
-      panX = panStartOffset.x - (dxPx / Math.max(1, rect.width)) * (CANVAS_W / scale);
-      panY = panStartOffset.y - (dyPx / Math.max(1, rect.height)) * (CANVAS_H / scale);
+      panX = panStartOffset.x - (dxPx / Math.max(1, rect.width)) * (canvasW / scale);
+      panY = panStartOffset.y - (dyPx / Math.max(1, rect.height)) * (canvasH / scale);
     }
   }
 
@@ -337,7 +377,7 @@
   function onWheel(e: WheelEvent) {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-    const nextScale = Math.max(0.5, Math.min(3.5, scale * factor));
+    const nextScale = Math.max(0.45, Math.min(4.0, scale * factor));
     const cursorBefore = clientToSvg(e.clientX, e.clientY);
     scale = nextScale;
     const cursorAfter = clientToSvg(e.clientX, e.clientY);
@@ -365,19 +405,40 @@
   class="graph-backdrop"
   role="dialog"
   aria-modal="true"
-  aria-label={lang === 'en' ? 'Collection citation graph' : 'Grafo citazioni collezione'}
+  aria-label={isCatalogMode
+    ? lang === 'en'
+      ? 'Full catalog citation graph'
+      : 'Grafo citazioni intero catalogo'
+    : lang === 'en'
+      ? 'Collection citation graph'
+      : 'Grafo citazioni collezione'}
 >
   <div class="graph-modal">
     <div class="gm-header">
       <div class="gm-title-wrap">
         <h3>
           {lang === 'en' ? 'Citation Graph' : 'Grafo Citazioni'} ·
-          <span>{graph?.collection_name || collectionName}</span>
+          <span>
+            {#if isCatalogMode}
+              {lang === 'en' ? 'Entire Catalog' : 'Intero Catalogo'}
+            {:else}
+              {graph?.collection_name || collectionName}
+            {/if}
+          </span>
         </h3>
         {#if graph && !loading}
           <span class="gm-stats">
-            {graph.nodes.length} {lang === 'en' ? 'papers' : 'documenti'} · {graph.edges.length}
+            {layoutNodes.length}
+            {#if isCatalogMode && graph.total_documents && graph.total_documents > layoutNodes.length}
+              / {graph.total_documents}
+            {/if}
+            {lang === 'en' ? 'docs' : 'documenti'} · {visibleEdges.length}
             {lang === 'en' ? 'local citations' : 'citazioni locali'}
+            {#if (graph.truncated_nodes ?? 0) > 0}
+              · {lang === 'en'
+                ? `+${graph.truncated_nodes} omitted`
+                : `+${graph.truncated_nodes} omessi`}
+            {/if}
           </span>
         {/if}
       </div>
@@ -388,42 +449,102 @@
           placeholder={lang === 'en' ? 'Highlight author or title…' : 'Evidenzia autore o titolo…'}
           bind:value={searchFilter}
         />
-        <label class="gm-toggle">
-          <input
-            type="checkbox"
-            checked={includeNeighbors}
-            onchange={(e) => {
-              includeNeighbors = (e.currentTarget as HTMLInputElement).checked;
-              void loadGraph();
-            }}
-          />
-          <span>
-            {lang === 'en'
-              ? 'Include linked library neighbors'
-              : 'Includi paper collegati fuori collezione'}
-          </span>
-        </label>
+        {#if hasBooksInGraph}
+          <div class="gm-seg" role="group" aria-label={lang === 'en' ? 'Filter type' : 'Filtra tipo'}>
+            <button
+              type="button"
+              class:active={workFilter === 'all'}
+              onclick={() => {
+                workFilter = 'all';
+                if (graph) applyWorkFilterAndLayout(graph, 'all');
+              }}
+            >
+              {tr(lang, 'filterAll')}
+            </button>
+            <button
+              type="button"
+              class:active={workFilter === 'paper'}
+              onclick={() => {
+                workFilter = 'paper';
+                if (graph) applyWorkFilterAndLayout(graph, 'paper');
+              }}
+            >
+              {tr(lang, 'filterPapers')}
+            </button>
+            <button
+              type="button"
+              class:active={workFilter === 'book'}
+              onclick={() => {
+                workFilter = 'book';
+                if (graph) applyWorkFilterAndLayout(graph, 'book');
+              }}
+            >
+              {tr(lang, 'filterBooks')}
+            </button>
+          </div>
+        {/if}
+        {#if isCatalogMode}
+          <label class="gm-toggle">
+            <input
+              type="checkbox"
+              checked={includeIsolated}
+              onchange={(e) => {
+                includeIsolated = (e.currentTarget as HTMLInputElement).checked;
+                void loadGraph();
+              }}
+            />
+            <span>
+              {lang === 'en' ? 'Show isolated docs' : 'Mostra documenti isolati'}
+            </span>
+          </label>
+        {:else}
+          <label class="gm-toggle">
+            <input
+              type="checkbox"
+              checked={includeNeighbors}
+              onchange={(e) => {
+                includeNeighbors = (e.currentTarget as HTMLInputElement).checked;
+                void loadGraph();
+              }}
+            />
+            <span>
+              {lang === 'en'
+                ? 'Include linked library neighbors'
+                : 'Includi paper collegati fuori collezione'}
+            </span>
+          </label>
+        {/if}
         <button type="button" class="gm-btn" onclick={resetView} title="Reset zoom">
           1:1
         </button>
-        <button type="button" class="gm-close" onclick={onClose} aria-label={tr(lang, 'close')}>✕</button>
+        <button type="button" class="gm-close" onclick={onClose} aria-label={tr(lang, 'close')}>
+          <Icon name="x" size={14} />
+        </button>
       </div>
     </div>
 
     <div class="gm-stage">
       {#if loading}
         <div class="gm-center-msg">
-          {lang === 'en'
-            ? 'Building local citation graph…'
-            : 'Generazione del grafo locale delle citazioni…'}
+          {isCatalogMode
+            ? lang === 'en'
+              ? 'Building full-catalog citation graph…'
+              : 'Generazione del grafo delle citazioni dell’intero catalogo…'
+            : lang === 'en'
+              ? 'Building local citation graph…'
+              : 'Generazione del grafo locale delle citazioni…'}
         </div>
       {:else if errorMsg}
         <div class="gm-center-msg err">{errorMsg}</div>
-      {:else if !graph || graph.nodes.length === 0}
+      {:else if !graph || layoutNodes.length === 0}
         <div class="gm-center-msg">
-          {lang === 'en'
-            ? 'This collection has no documents yet.'
-            : 'Questa collezione non contiene ancora documenti.'}
+          {isCatalogMode
+            ? lang === 'en'
+              ? 'No matching documents in your catalog yet.'
+              : 'Nessun documento corrispondente presente nel catalogo.'
+            : lang === 'en'
+              ? 'This collection has no documents yet.'
+              : 'Questa collezione non contiene ancora documenti.'}
         </div>
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -433,7 +554,7 @@
           class="gm-svg"
           role="application"
           aria-label={lang === 'en' ? 'Interactive citation graph' : 'Grafo interattivo citazioni'}
-          viewBox={`${panX.toFixed(1)} ${panY.toFixed(1)} ${(CANVAS_W / scale).toFixed(1)} ${(CANVAS_H / scale).toFixed(1)}`}
+          viewBox={`${panX.toFixed(1)} ${panY.toFixed(1)} ${(canvasW / scale).toFixed(1)} ${(canvasH / scale).toFixed(1)}`}
           onpointerdown={onSvgPointerDown}
           onpointermove={onSvgPointerMove}
           onpointerup={onSvgPointerUp}
@@ -462,7 +583,7 @@
               markerHeight="7"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb" />
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" class="marker-out" />
             </marker>
             <marker
               id="arrow-in"
@@ -473,7 +594,7 @@
               markerHeight="7"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#16a34a" />
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" class="marker-in" />
             </marker>
           </defs>
 
@@ -483,16 +604,16 @@
               x1={tick.x}
               y1={PAD_TOP - 16}
               x2={tick.x}
-              y2={CANVAS_H - PAD_BOT + 12}
+              y2={canvasH - PAD_BOT + 12}
               class="year-guide"
             />
-            <text x={tick.x} y={CANVAS_H - PAD_BOT + 30} class="year-label" text-anchor="middle">
+            <text x={tick.x} y={canvasH - PAD_BOT + 30} class="year-label" text-anchor="middle">
               {tick.year}
             </text>
           {/each}
 
           <!-- Directed citation edges (citing -> cited) -->
-          {#each graph.edges as edge (`${edge.source_doc_id}-${edge.target_doc_id}`)}
+          {#each visibleEdges as edge (`${edge.source_doc_id}-${edge.target_doc_id}`)}
             {@const d = edgePath(edge)}
             {#if d}
               {@const isOut = activeFocusId !== null && edge.source_doc_id === activeFocusId}
@@ -513,10 +634,11 @@
             {/if}
           {/each}
 
-          <!-- Paper nodes -->
+          <!-- Paper & Book nodes -->
           {#each layoutNodes as node (node.document_id)}
             {@const isSelected = selectedId === node.document_id}
             {@const isFocus = activeFocusId === node.document_id}
+            {@const isBook = node.work_type === 'book'}
             {@const isRelated =
               neighborSets.cites.has(node.document_id) ||
               neighborSets.citedBy.has(node.document_id)}
@@ -526,6 +648,7 @@
             <g
               class="node-g"
               class:external={!node.in_collection}
+              class:is-book={isBook}
               class:selected={isSelected}
               class:dimmed={focusDim || searchDim}
               transform={`translate(${node.x.toFixed(1)}, ${node.y.toFixed(1)})`}
@@ -552,7 +675,18 @@
                 }
               }}
             >
-              <circle r={node.r} class="node-circle" />
+              {#if isBook}
+                <rect
+                  x={-node.r * 0.92}
+                  y={-node.r * 0.92}
+                  width={node.r * 1.84}
+                  height={node.r * 1.84}
+                  rx="4"
+                  class="node-circle book-shape"
+                />
+              {:else}
+                <circle r={node.r} class="node-circle" />
+              {/if}
               {#if node.in_degree > 0}
                 <text y="3.5" class="node-deg" text-anchor="middle">{node.in_degree}</text>
               {/if}
@@ -563,10 +697,10 @@
           {/each}
         </svg>
 
-        {#if graph.edges.length === 0}
+        {#if visibleEdges.length === 0}
           <div class="gm-empty-banner">
             {lang === 'en'
-              ? 'No local citation links detected between these papers yet. Fetch bibliographic metadata (Crossref / OpenAlex / S2) or index references to reveal citation edges.'
+              ? 'No local citation links detected between these documents yet. Fetch bibliographic metadata (Crossref / OpenAlex / S2) or index references to reveal citation edges.'
               : 'Nessun collegamento citazionale locale rilevato ancora tra questi documenti. Scarica i metadati bibliografici (Crossref / OpenAlex / S2) o indicizza le bibliografie per far emergere gli archi.'}
           </div>
         {/if}
@@ -575,11 +709,16 @@
           <div class="gm-card">
             <div class="gm-card-top">
               <strong>{selectedNode.title}</strong>
-              {#if !selectedNode.in_collection}
-                <span class="gm-ext-badge">
-                  {lang === 'en' ? 'Outside collection' : 'Fuori collezione'}
-                </span>
-              {/if}
+              <div class="gm-card-badges">
+                {#if selectedNode.work_type === 'book'}
+                  <span class="gm-book-badge">{tr(lang, 'bookBadge')}</span>
+                {/if}
+                {#if !selectedNode.in_collection}
+                  <span class="gm-ext-badge">
+                    {lang === 'en' ? 'Outside collection' : 'Fuori collezione'}
+                  </span>
+                {/if}
+              </div>
             </div>
             <div class="gm-card-meta">
               {#if selectedNode.authors_summary}
@@ -616,7 +755,8 @@
                   onClose();
                 }}
               >
-                {tr(lang, 'openSideBySideBtn')}
+                <Icon name="columns" size={13} />
+                <span>{lang === 'en' ? 'Split' : 'Affianca'}</span>
               </button>
             </div>
           </div>
@@ -628,9 +768,21 @@
       <div class="gm-legend">
         <span class="leg-item">
           <span class="leg-dot in-col"></span>
-          {lang === 'en' ? 'In collection' : 'Nella collezione'}
+          {isCatalogMode
+            ? lang === 'en'
+              ? 'Paper'
+              : 'Paper'
+            : lang === 'en'
+              ? 'In collection'
+              : 'Nella collezione'}
         </span>
-        {#if includeNeighbors}
+        {#if hasBooksInGraph}
+          <span class="leg-item">
+            <span class="leg-dot book-dot"></span>
+            {lang === 'en' ? 'Book' : 'Libro'}
+          </span>
+        {/if}
+        {#if !isCatalogMode && includeNeighbors}
           <span class="leg-item">
             <span class="leg-dot ext-col"></span>
             {lang === 'en' ? 'Linked library paper' : 'Paper collegato in libreria'}
@@ -659,7 +811,7 @@
     position: fixed;
     inset: 0;
     z-index: 95;
-    background: rgba(15, 23, 42, 0.52);
+    background: rgba(12, 18, 34, 0.56);
     backdrop-filter: blur(3px);
     display: flex;
     align-items: center;
@@ -667,12 +819,12 @@
     padding: 20px;
   }
   .graph-modal {
-    width: min(1080px, 94vw);
-    height: min(720px, 88vh);
+    width: min(1140px, 95vw);
+    height: min(760px, 90vh);
     background: var(--bg-panel);
     border: 1px solid var(--border);
     border-radius: 12px;
-    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.32);
+    box-shadow: var(--shadow-lg);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -705,6 +857,7 @@
   .gm-stats {
     font-size: 11.5px;
     color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
   .gm-controls {
     display: flex;
@@ -721,6 +874,28 @@
     color: var(--text);
     font-size: 12px;
   }
+  .gm-seg {
+    display: inline-flex;
+    background: var(--bg-muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 1px;
+    gap: 1px;
+  }
+  .gm-seg button {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .gm-seg button.active {
+    background: var(--accent-solid);
+    color: var(--accent-fg);
+  }
   .gm-toggle {
     display: inline-flex;
     align-items: center;
@@ -731,6 +906,9 @@
     user-select: none;
   }
   .gm-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 4px 9px;
     border-radius: 6px;
     border: 1px solid var(--border);
@@ -745,16 +923,24 @@
     color: var(--accent);
   }
   .gm-btn.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
+    background: var(--accent-solid);
+    border-color: transparent;
+    color: var(--accent-fg);
+  }
+  .gm-btn.primary:hover {
+    filter: brightness(1.08);
+    color: var(--accent-fg);
   }
   .gm-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border: 1px solid var(--border);
     background: var(--bg-panel);
     color: var(--text-muted);
     width: 26px;
     height: 26px;
+    padding: 0;
     border-radius: 6px;
     cursor: pointer;
   }
@@ -791,7 +977,7 @@
     text-align: center;
   }
   .gm-center-msg.err {
-    color: #dc2626;
+    color: var(--danger);
   }
   .year-guide {
     stroke: var(--border);
@@ -812,14 +998,20 @@
     transition: opacity 0.14s ease, stroke-width 0.14s ease;
   }
   .edge-path.edge-out {
-    stroke: #2563eb;
+    stroke: var(--accent);
     stroke-width: 2.2;
-    opacity: 0.92;
+    opacity: 0.94;
+  }
+  .marker-out {
+    fill: var(--accent);
+  }
+  .marker-in {
+    fill: var(--success);
   }
   .edge-path.edge-in {
-    stroke: #16a34a;
+    stroke: var(--success);
     stroke-width: 2.2;
-    opacity: 0.92;
+    opacity: 0.94;
   }
   .edge-path.dimmed {
     opacity: 0.08;
@@ -832,10 +1024,13 @@
     opacity: 0.22;
   }
   .node-circle {
-    fill: var(--accent);
+    fill: var(--accent-solid);
     stroke: var(--bg);
     stroke-width: 2;
     transition: transform 0.12s ease, stroke-width 0.12s ease;
+  }
+  .node-circle.book-shape {
+    fill: var(--book);
   }
   .node-g.external .node-circle {
     fill: var(--bg-panel);
@@ -876,11 +1071,11 @@
     padding: 7px 12px;
     border-radius: 8px;
     border: 1px solid var(--border);
-    background: var(--bg-panel);
+    background: var(--surface-elevated);
     color: var(--text-muted);
     font-size: 11.5px;
     text-align: center;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+    box-shadow: var(--shadow-md);
     pointer-events: none;
   }
   .gm-card {
@@ -888,11 +1083,11 @@
     left: 14px;
     bottom: 14px;
     width: min(370px, calc(100% - 28px));
-    background: var(--bg-panel);
+    background: var(--surface-elevated);
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 10px 12px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+    box-shadow: var(--shadow-md);
     display: flex;
     flex-direction: column;
     gap: 5px;
@@ -906,6 +1101,21 @@
     line-height: 1.35;
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+  .gm-card-badges {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .gm-book-badge {
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--book-soft);
+    color: var(--book);
+    border: 1px solid var(--book-border);
   }
   .gm-ext-badge {
     flex-shrink: 0;
@@ -930,10 +1140,10 @@
     font-weight: 600;
   }
   .deg-out {
-    color: #2563eb;
+    color: var(--accent);
   }
   .deg-in {
-    color: #16a34a;
+    color: var(--success);
   }
   .gm-card-actions {
     display: flex;
@@ -970,7 +1180,11 @@
     display: inline-block;
   }
   .leg-dot.in-col {
-    background: var(--accent);
+    background: var(--accent-solid);
+  }
+  .leg-dot.book-dot {
+    background: var(--book);
+    border-radius: 2.5px;
   }
   .leg-dot.ext-col {
     background: var(--bg-panel);
@@ -982,9 +1196,9 @@
     display: inline-block;
   }
   .leg-line.out {
-    background: #2563eb;
+    background: var(--accent);
   }
   .leg-line.in {
-    background: #16a34a;
+    background: var(--success);
   }
 </style>

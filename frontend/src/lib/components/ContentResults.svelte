@@ -13,6 +13,7 @@
   import { hasMathDelimiters } from '../katexLoader';
   import { buildHighlightedSnippet } from '../viewerUtils';
   import MathMarkdown from './MathMarkdown.svelte';
+  import Icon from './Icon.svelte';
 
   interface Props {
     lang?: Lang;
@@ -258,7 +259,9 @@
           <span class="af-chip">{chip}</span>
         {/each}
         {#if onClearContentFilters}
-          <button type="button" class="af-clear" onclick={onClearContentFilters}>✕</button>
+          <button type="button" class="af-clear" aria-label={tr(lang, 'btnClear')} onclick={onClearContentFilters}>
+            <Icon name="x" size={12} />
+          </button>
         {/if}
       </div>
     {/if}
@@ -409,7 +412,7 @@
                 toggle(doc.document_id);
               }}
             >
-              {collapsed[doc.document_id] ? '▸' : '▾'}
+              <Icon name={collapsed[doc.document_id] ? 'chevron-right' : 'chevron-down'} size={13} />
             </button>
             <span class="fmt-badge">{doc.format.toUpperCase()}</span>
             {#if doc.work_type === 'book'}
@@ -512,17 +515,17 @@
     color: var(--text);
   }
   .seg-btn.active {
-    background: var(--accent);
-    color: #fff;
+    background: var(--accent-solid);
+    color: var(--accent-fg);
   }
   .book-badge {
     font-size: 9.5px;
     font-weight: 700;
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(16, 185, 129, 0.14);
-    color: #047857;
-    border: 1px solid rgba(16, 185, 129, 0.32);
+    background: var(--book-soft);
+    color: var(--book);
+    border: 1px solid var(--book-border);
     flex-shrink: 0;
   }
   .hint {
@@ -656,8 +659,9 @@
   .llm-warn-chip {
     padding: 1px 6px;
     border-radius: 999px;
-    background: rgba(245, 158, 11, 0.16);
-    border: 1px solid rgba(245, 158, 11, 0.4);
+    background: var(--warn-soft);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-text);
     font-size: 10px;
     font-weight: 600;
   }
@@ -666,8 +670,8 @@
     font-size: 12px;
     font-weight: 600;
     border-radius: 6px;
-    background: var(--accent);
-    color: #fff;
+    background: var(--accent-solid);
+    color: var(--accent-fg);
     border: none;
     cursor: pointer;
   }
@@ -839,8 +843,8 @@
     font-weight: 700;
     padding: 0 5px;
     border-radius: 4px;
-    background: rgba(16, 185, 129, 0.14);
-    color: #047857;
-    border: 1px solid rgba(16, 185, 129, 0.3);
+    background: var(--book-soft);
+    color: var(--book);
+    border: 1px solid var(--book-border);
   }
 </style>

@@ -505,6 +505,11 @@ export const api = {
       collectionId,
       includeNeighbors,
     }),
+  getCatalogCitationGraph: (includeIsolated = false, maxNodes = 300) =>
+    invoke<import('./types').CollectionCitationGraph>('get_catalog_citation_graph_cmd', {
+      includeIsolated,
+      maxNodes,
+    }),
   upsertReadingState: (fileId: number, patch: ReadingStatePatch) =>
     invoke<FileReadingState>('upsert_reading_state_cmd', { fileId, patch }),
   setDocumentReadingStatus: (documentId: number, status: string) =>

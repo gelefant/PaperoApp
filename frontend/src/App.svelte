@@ -60,6 +60,9 @@
   import ContextMenu, { type ContextTarget } from './lib/components/ContextMenu.svelte';
   import RightInspector from './lib/components/RightInspector.svelte';
   import CommandPalette, { type PaletteAction } from './lib/components/CommandPalette.svelte';
+  import ToastStack, { type ToastItem } from './lib/components/ToastStack.svelte';
+  import StatusBar, { type BackgroundProgress } from './lib/components/StatusBar.svelte';
+  import Icon from './lib/components/Icon.svelte';
 
   // Check if launched as a detached viewer window (`?viewerFileId=...&page=...`)
   const urlParams = new URLSearchParams(window.location.search);
@@ -101,7 +104,66 @@
   const viewerTabs = createViewerTabsState();
 
   let scanning = $state(false);
-  let scanStatusText = $state('');
+  let scanPaused = $state(false);
+  let scanProgressText = $state('');
+  let bulkMetaProgress = $state<BackgroundProgress | null>(null);
+  let ocrProgress = $state<BackgroundProgress | null>(null);
+  let toasts = $state<ToastItem[]>([]);
+  let nextToastId = 1;
+  const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  function dismissToast(id: number) {
+    const t = toastTimers.get(id);
+    if (t) {
+      clearTimeout(t);
+      toastTimers.delete(id);
+    }
+    toasts = toasts.filter((item) => item.id !== id);
+  }
+
+  function scheduleToastDismiss(id: number, ms: number) {
+    const prev = toastTimers.get(id);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      toastTimers.delete(id);
+      toasts = toasts.filter((item) => item.id !== id);
+    }, ms);
+    toastTimers.set(id, timer);
+  }
+
+  function setToastHover(id: number, hovered: boolean) {
+    if (hovered) {
+      const prev = toastTimers.get(id);
+      if (prev) {
+        clearTimeout(prev);
+        toastTimers.delete(id);
+      }
+    } else {
+      const found = toasts.find((t) => t.id === id);
+      if (found) {
+        scheduleToastDismiss(id, found.kind === 'error' ? 3500 : 2200);
+      }
+    }
+  }
+
+  function pushToast(
+    message: string,
+    kind: ToastItem['kind'] = 'info',
+    durationMs?: number
+  ) {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    // Deduplicate consecutive identical messages by refreshing timer
+    const existing = toasts.find((t) => t.message === trimmed && t.kind === kind);
+    const ms = durationMs ?? (kind === 'error' ? 6200 : kind === 'warn' ? 4600 : 3600);
+    if (existing) {
+      scheduleToastDismiss(existing.id, ms);
+      return;
+    }
+    const id = nextToastId++;
+    toasts = [...toasts.slice(-3), { id, message: trimmed, kind }];
+    scheduleToastDismiss(id, ms);
+  }
   let mscTree = $state.raw<MscTreeNode[]>([]);
   let clusters = $state.raw<TopicClusterView[]>([]);
   let tags = $state.raw<TagSummary[]>([]);
@@ -120,7 +182,9 @@
   let statementKindGroup = $state<string>('all');
   let commandPaletteOpen = $state(false);
   let classicsModalOpen = $state(false);
-  let collectionGraphModal = $state<CollectionView | null>(null);
+  let citationGraphModal = $state<
+    { mode: 'collection'; collection: CollectionView } | { mode: 'catalog' } | null
+  >(null);
   let collectionBibModal = $state<CollectionView | null>(null);
   let collectionBibBusy = $state(false);
   let collectionBibErr = $state('');
@@ -166,6 +230,7 @@
 
   $effect(() => {
     document.documentElement.dataset.theme = settings?.ui_theme ?? 'system';
+    document.documentElement.dataset.listDensity = settings?.list_font_size ?? 'normal';
   });
 
   const activeWorkCategory = $derived<WorkCategory>(
@@ -192,10 +257,16 @@
     const verifiedDocIds = new Set<number>();
     let unverifiedCount = 0;
     let unresolvedCount = 0;
+    let readingCount = 0;
+    let starredCount = 0;
+    let recentCount = 0;
 
     for (const d of allDocuments) {
       byDocId.set(d.document_id, d);
       byFileId.set(d.file_id, d);
+      if (d.reading_status === 'reading') readingCount++;
+      if (d.is_starred) starredCount++;
+      if (d.last_opened_at !== null && d.last_opened_at !== undefined) recentCount++;
       if (d.metadata_verified) {
         verifiedDocIds.add(d.document_id);
       } else {
@@ -206,7 +277,16 @@
       }
     }
 
-    return { byDocId, byFileId, verifiedDocIds, unverifiedCount, unresolvedCount };
+    return {
+      byDocId,
+      byFileId,
+      verifiedDocIds,
+      unverifiedCount,
+      unresolvedCount,
+      readingCount,
+      starredCount,
+      recentCount,
+    };
   });
 
   const selectedFileId = $derived(
@@ -690,10 +770,12 @@
 
   function handleToggleZenMode() {
     if (!layout.toggleZenMode(viewerTabs.tabs.length > 0)) {
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? 'Open a document first to use Zen reading mode.'
-          : 'Apri prima un documento per usare la modalità lettura Zen.';
+          : 'Apri prima un documento per usare la modalità lettura Zen.',
+        'info'
+      );
     }
   }
 
@@ -722,10 +804,12 @@
       const updated = await api.setCollectionBibSync(col.id, chosen, true);
       collectionBibModal = updated;
       await refreshTaxonomy();
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Linked "${updated.name}" to ${chosen} (Auto-Sync active)`
-          : `Collezione «${updated.name}» collegata a ${chosen} (Auto-Sync attivo)`;
+          : `Collezione «${updated.name}» collegata a ${chosen} (Auto-Sync attivo)`,
+        'success'
+      );
     } catch (e) {
       collectionBibErr = String(e);
     } finally {
@@ -742,10 +826,12 @@
       const updated = await api.setCollectionBibSync(col.id, null, false);
       collectionBibModal = updated;
       await refreshTaxonomy();
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Unlinked .bib auto-sync for "${updated.name}"`
-          : `Auto-Sync .bib scollegato per «${updated.name}»`;
+          : `Auto-Sync .bib scollegato per «${updated.name}»`,
+        'info'
+      );
     } catch (e) {
       collectionBibErr = String(e);
     } finally {
@@ -758,14 +844,16 @@
     collectionBibErr = '';
     try {
       const [path, count] = await api.syncCollectionBibtexNow(col.id);
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Synced ${count} entries from "${col.name}" to ${path}`
-          : `Sincronizzate ${count} voci di «${col.name}» in ${path}`;
+          : `Sincronizzate ${count} voci di «${col.name}» in ${path}`,
+        'success'
+      );
     } catch (e) {
       const msg = String(e);
       collectionBibErr = msg;
-      scanStatusText = msg;
+      pushToast(msg, 'error');
     } finally {
       collectionBibBusy = false;
     }
@@ -773,6 +861,19 @@
 
   const paletteActions = $derived.by((): PaletteAction[] => {
     const list: PaletteAction[] = [
+      {
+        id: 'catalog-graph',
+        label: lang === 'en' ? 'Catalog Citation Graph' : 'Grafo Citazioni Catalogo',
+        hint:
+          lang === 'en'
+            ? 'Visualize local citations across all papers & books'
+            : 'Visualizza la rete di citazioni di tutto il catalogo',
+        run: () => {
+          if (allDocuments.length > 0) {
+            citationGraphModal = { mode: 'catalog' };
+          }
+        },
+      },
       {
         id: 'classics',
         label: tr(lang, 'suggestedClassicsTitle'),
@@ -849,7 +950,10 @@
         run: () => {
           void api.getDocumentCiteKey(docId, metaFilter.collection_id ?? null).then(async (p) => {
             await navigator.clipboard.writeText(p.cite_command);
-            scanStatusText = `Copiato ${p.cite_command}`;
+            pushToast(
+              lang === 'en' ? `Copied ${p.cite_command}` : `Copiato ${p.cite_command}`,
+              'success'
+            );
           });
         },
       });
@@ -935,7 +1039,10 @@
     const res = await api.getDocumentCiteKey(docId, metaFilter.collection_id ?? null);
     try {
       await navigator.clipboard.writeText(res.cite_command);
-      scanStatusText = `Copiato ${res.cite_command}`;
+      pushToast(
+        lang === 'en' ? `Copied ${res.cite_command}` : `Copiato ${res.cite_command}`,
+        'success'
+      );
     } catch {
       // Ignore clipboard error
     }
@@ -966,10 +1073,12 @@
 
   async function handleBatchAddTag(docIds: number[], tagName: string) {
     const n = await api.batchAddTag(docIds, tagName);
-    scanStatusText =
+    pushToast(
       lang === 'en'
         ? `Added tag #${tagName} to ${n} document(s).`
-        : `Tag #${tagName} aggiunto a ${n} documenti.`;
+        : `Tag #${tagName} aggiunto a ${n} documenti.`,
+      'success'
+    );
     await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
     if (selectedDocId !== null && docIds.includes(selectedDocId)) {
       await loadInspectorMetadata(selectedDocId);
@@ -978,10 +1087,12 @@
 
   async function handleBatchRemoveTag(docIds: number[], tagName: string) {
     const n = await api.batchRemoveTag(docIds, tagName);
-    scanStatusText =
+    pushToast(
       lang === 'en'
         ? `Removed tag #${tagName} from ${n} document(s).`
-        : `Tag #${tagName} rimosso da ${n} documenti.`;
+        : `Tag #${tagName} rimosso da ${n} documenti.`,
+      'info'
+    );
     await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
     if (selectedDocId !== null && docIds.includes(selectedDocId)) {
       await loadInspectorMetadata(selectedDocId);
@@ -990,13 +1101,16 @@
 
   async function handleBatchSetVerified(docIds: number[], verified: boolean) {
     const n = await api.batchSetVerified(docIds, verified);
-    scanStatusText = verified
-      ? lang === 'en'
-        ? `Marked ${n} document(s) as verified ✓.`
-        : `${n} documenti segnati come verificati ✓.`
-      : lang === 'en'
-        ? `Removed verification from ${n} document(s).`
-        : `Verifica rimossa da ${n} documenti.`;
+    pushToast(
+      verified
+        ? lang === 'en'
+          ? `Marked ${n} document(s) as verified.`
+          : `${n} documenti segnati come verificati.`
+        : lang === 'en'
+          ? `Removed verification from ${n} document(s).`
+          : `Verifica rimossa da ${n} documenti.`,
+      'success'
+    );
     await refreshDocuments(true);
     if (selectedDocId !== null && docIds.includes(selectedDocId)) {
       await loadInspectorMetadata(selectedDocId);
@@ -1006,10 +1120,12 @@
   async function handleBatchAddToCollection(collectionId: number, docIds: number[]) {
     const n = await api.addDocsToCollection(collectionId, docIds);
     const col = collections.find((c) => c.id === collectionId);
-    scanStatusText =
+    pushToast(
       lang === 'en'
         ? `Added ${n} document(s) to collection "${col?.name ?? collectionId}".`
-        : `Aggiunti ${n} documenti alla collezione «${col?.name ?? collectionId}».`;
+        : `Aggiunti ${n} documenti alla collezione «${col?.name ?? collectionId}».`,
+      'success'
+    );
     await refreshTaxonomy();
     if (selectedDocId !== null && docIds.includes(selectedDocId)) {
       await loadInspectorMetadata(selectedDocId);
@@ -1023,10 +1139,12 @@
     });
     if (!outPath) return;
     await api.exportBibtexMany(docIds, outPath);
-    scanStatusText =
+    pushToast(
       lang === 'en'
         ? `Exported ${docIds.length} BibTeX records to ${outPath}`
-        : `Esportati ${docIds.length} record BibTeX in ${outPath}`;
+        : `Esportati ${docIds.length} record BibTeX in ${outPath}`,
+      'success'
+    );
   }
 
   async function handleBatchExportCsv(docIds: number[]) {
@@ -1036,25 +1154,31 @@
     });
     if (!outPath) return;
     await api.exportCsvMany(docIds, outPath);
-    scanStatusText =
+    pushToast(
       lang === 'en'
         ? `Exported ${docIds.length} CSV records to ${outPath}`
-        : `Esportati ${docIds.length} record CSV in ${outPath}`;
+        : `Esportati ${docIds.length} record CSV in ${outPath}`,
+      'success'
+    );
   }
 
   async function handleBatchEnqueueOcr(docIds: number[]) {
     const queued = await api.batchEnqueueOcr(docIds);
     if (queued === 0) {
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? 'No scanned files to queue for OCR in this selection.'
-          : 'Nessun file da accodare per OCR nella selezione.';
+          : 'Nessun file da accodare per OCR nella selezione.',
+        'info'
+      );
       return;
     }
-    scanStatusText =
+    pushToast(
       lang === 'en'
         ? `Queued ${queued} file(s) for OCR. Starting…`
-        : `${queued} file accodati per OCR. Avvio elaborazione…`;
+        : `${queued} file accodati per OCR. Avvio elaborazione…`,
+      'info'
+    );
     await handleRunPendingOcr();
   }
 
@@ -1062,13 +1186,18 @@
     knnBusy = true;
     try {
       const rep = await api.runKnnMscProposals(7);
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `k-NN MSC: created ${rep.proposed_count} proposal(s) (${rep.unlabeled_docs} unlabeled, ${rep.labeled_docs} confirmed).`
-          : `k-NN MSC: ${rep.proposed_count} proposte create (su ${rep.unlabeled_docs} senza MSC, ${rep.labeled_docs} confermati).`;
+          : `k-NN MSC: ${rep.proposed_count} proposte create (su ${rep.unlabeled_docs} senza MSC, ${rep.labeled_docs} confermati).`,
+        'success'
+      );
       await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
     } catch (e) {
-      scanStatusText = `${lang === 'en' ? 'k-NN MSC error' : 'Errore k-NN MSC'}: ${String(e)}`;
+      pushToast(
+        `${lang === 'en' ? 'k-NN MSC error' : 'Errore k-NN MSC'}: ${String(e)}`,
+        'error'
+      );
     } finally {
       knnBusy = false;
     }
@@ -1094,13 +1223,18 @@
     clusteringBusy = true;
     try {
       const rep = await api.runTopicClustering(null);
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Topic clusters: ${rep.clusters_created} cluster(s) across ${rep.documents_clustered} document(s) (silhouette ${rep.silhouette_score.toFixed(2)}).`
-          : `Gruppi tematici: ${rep.clusters_created} cluster su ${rep.documents_clustered} documenti (silhouette ${rep.silhouette_score.toFixed(2)}).`;
+          : `Gruppi tematici: ${rep.clusters_created} cluster su ${rep.documents_clustered} documenti (silhouette ${rep.silhouette_score.toFixed(2)}).`,
+        'success'
+      );
       await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
     } catch (e) {
-      scanStatusText = `${lang === 'en' ? 'Clustering error' : 'Errore clustering'}: ${String(e)}`;
+      pushToast(
+        `${lang === 'en' ? 'Clustering error' : 'Errore clustering'}: ${String(e)}`,
+        'error'
+      );
     } finally {
       clusteringBusy = false;
     }
@@ -1198,7 +1332,7 @@
     try {
       embedProgress = await api.setEmbedPaused(paused);
     } catch (e) {
-      scanStatusText = `Errore controllo embedding ML: ${String(e)}`;
+      pushToast(`Errore controllo embedding ML: ${String(e)}`, 'error');
     }
   }
 
@@ -1211,47 +1345,67 @@
   }
 
   async function handleRunOcrForFile(fileId: number) {
-    scanStatusText = lang === 'en' ? `Running OCR on file #${fileId}…` : `OCR in corso su file #${fileId}…`;
+    ocrProgress = {
+      label: lang === 'en' ? `OCR on file #${fileId}…` : `OCR in corso su file #${fileId}…`,
+    };
     try {
       const rep = await api.runOcrForFile(fileId, (ev) => {
-        scanStatusText =
-          lang === 'en'
-            ? `OCR file #${ev.file_id}: page ${ev.page_ord}/${ev.total_pages}…`
-            : `OCR file #${ev.file_id}: pagina ${ev.page_ord}/${ev.total_pages}…`;
+        ocrProgress = {
+          label:
+            lang === 'en'
+              ? `OCR file #${ev.file_id}: page ${ev.page_ord}/${ev.total_pages}`
+              : `OCR file #${ev.file_id}: pagina ${ev.page_ord}/${ev.total_pages}`,
+          current: ev.page_ord,
+          total: ev.total_pages,
+        };
       });
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `OCR completed (${rep.languages_used}): ${rep.pages_processed} pages, ${rep.passages_indexed} passages indexed.`
-          : `OCR completato (${rep.languages_used}): ${rep.pages_processed} pagine, ${rep.passages_indexed} passaggi indicizzati.`;
+          : `OCR completato (${rep.languages_used}): ${rep.pages_processed} pagine, ${rep.passages_indexed} passaggi indicizzati.`,
+        'success'
+      );
       await refreshLibrary();
     } catch (e) {
-      scanStatusText = `${lang === 'en' ? 'OCR error' : 'Errore OCR'}: ${e}`;
+      pushToast(`${lang === 'en' ? 'OCR error' : 'Errore OCR'}: ${e}`, 'error');
+    } finally {
+      ocrProgress = null;
     }
   }
 
   async function handleRunPendingOcr() {
-    scanStatusText =
-      lang === 'en'
-        ? 'Starting OCR on scanned files without a text layer…'
-        : 'Avvio OCR su file scansionati senza livello di testo…';
+    ocrProgress = {
+      label:
+        lang === 'en'
+          ? 'Running OCR on scanned files…'
+          : 'OCR su file scansionati in corso…',
+    };
     try {
       const reports = await api.runPendingOcr((ev) => {
-        scanStatusText =
-          lang === 'en'
-            ? `OCR file #${ev.file_id}: page ${ev.page_ord}/${ev.total_pages}…`
-            : `OCR file #${ev.file_id}: pagina ${ev.page_ord}/${ev.total_pages}…`;
+        ocrProgress = {
+          label:
+            lang === 'en'
+              ? `OCR file #${ev.file_id}: page ${ev.page_ord}/${ev.total_pages}`
+              : `OCR file #${ev.file_id}: pagina ${ev.page_ord}/${ev.total_pages}`,
+          current: ev.page_ord,
+          total: ev.total_pages,
+        };
       });
-      scanStatusText =
+      pushToast(
         reports.length === 0
           ? lang === 'en'
             ? 'No scanned files pending OCR.'
             : 'Nessun file scansionato in attesa di OCR.'
           : lang === 'en'
             ? `Batch OCR completed on ${reports.length} file(s).`
-            : `OCR batch completato su ${reports.length} file.`;
+            : `OCR batch completato su ${reports.length} file.`,
+        reports.length === 0 ? 'info' : 'success'
+      );
       await refreshLibrary();
     } catch (e) {
-      scanStatusText = `${lang === 'en' ? 'OCR error' : 'Errore OCR'}: ${e}`;
+      pushToast(`${lang === 'en' ? 'OCR error' : 'Errore OCR'}: ${e}`, 'error');
+    } finally {
+      ocrProgress = null;
     }
   }
 
@@ -1262,10 +1416,12 @@
     });
     mlStatus = updated;
     if (updated.profiles.find((p) => p.profile === profile)?.ready) {
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Downloaded & verified ${profile} models (SHA-256). Background vector indexing started.`
-          : `Modelli ${profile} scaricati e verificati (SHA-256). Indicizzazione vettoriale avviata in background.`;
+          : `Modelli ${profile} scaricati e verificati (SHA-256). Indicizzazione vettoriale avviata in background.`,
+        'success'
+      );
       void refreshEmbedProgress();
     }
   }
@@ -1276,10 +1432,12 @@
 
   async function handleImportAltFormula(fileId: number, markdownText: string) {
     const rep = await api.importAltFormulaText(fileId, markdownText);
-    scanStatusText =
+    pushToast(
       lang === 'en'
         ? `Imported ${rep.passages_inserted} LaTeX passages into local cache (${rep.pages_parsed} pages).`
-        : `Importati ${rep.passages_inserted} passaggi LaTeX in cache (${rep.pages_parsed} pagine).`;
+        : `Importati ${rep.passages_inserted} passaggi LaTeX in cache (${rep.pages_parsed} pagine).`,
+      'success'
+    );
   }
 
   onMount(async () => {
@@ -1355,7 +1513,7 @@
             : `Backup aggiornato (${rep.files_count} file, ${kb} KB) in ${rep.archive_path}`;
         backupNotice = msg;
         backupError = '';
-        scanStatusText = msg;
+        pushToast(msg, 'success');
       } catch {
         // Ignore transient refresh race
       }
@@ -1390,10 +1548,12 @@
 
     const unBib = await listen<BibtexSyncReport>('papero://bibtex-synced', (ev) => {
       if (!appDestroyed) {
-        scanStatusText =
+        pushToast(
           lang === 'en'
             ? `Auto-synced ${ev.payload.count} BibTeX entries to ${ev.payload.path}`
-            : `Sincronizzate ${ev.payload.count} voci BibTeX in ${ev.payload.path}`;
+            : `Sincronizzate ${ev.payload.count} voci BibTeX in ${ev.payload.path}`,
+          'success'
+        );
       }
     });
     if (appDestroyed) {
@@ -1405,6 +1565,8 @@
 
   onDestroy(() => {
     appDestroyed = true;
+    for (const timer of toastTimers.values()) clearTimeout(timer);
+    toastTimers.clear();
     if (fsRefreshTimer) {
       clearTimeout(fsRefreshTimer);
       fsRefreshTimer = null;
@@ -1427,28 +1589,36 @@
 
   async function handleRescan() {
     scanning = true;
-    scanStatusText = lang === 'en' ? 'Scanning source folders…' : 'Avvio scansione cartelle…';
+    scanPaused = false;
+    scanProgressText = lang === 'en' ? 'Scanning source folders…' : 'Avvio scansione cartelle…';
+    let finalIndexingMsg = '';
     try {
       await api.triggerRescan((ev: ScanProgressEvent) => {
         if (ev.stage === 'scan_done') {
           const s = ev.summary;
-          scanStatusText =
+          scanProgressText =
             lang === 'en'
               ? `Scan: ${s.cnt_new} new, ${s.cnt_unchanged} unchanged, ${s.cnt_moved_renamed} moved, ${s.cnt_modified} modified, ${s.cnt_removed} removed. Extracting text…`
               : `Scansione: ${s.cnt_new} nuovi, ${s.cnt_unchanged} invariati, ${s.cnt_moved_renamed} spostati, ${s.cnt_modified} modificati, ${s.cnt_removed} rimossi. Estrazione testo…`;
         } else if (ev.stage === 'indexing_done') {
           const r = ev.report;
-          scanStatusText =
+          finalIndexingMsg =
             lang === 'en'
-              ? `Indexing complete: ${r.succeeded} file(s) (${r.passages_indexed} BM25 passages), ${r.failed} errors.`
-              : `Indicizzazione completata: ${r.succeeded} file (${r.passages_indexed} passaggi BM25), ${r.failed} errori.`;
+              ? `Indexing complete: ${r.succeeded} file(s) (${r.passages_indexed} BM25 passages)${r.failed > 0 ? `, ${r.failed} errors` : ''}.`
+              : `Indicizzazione completata: ${r.succeeded} file (${r.passages_indexed} passaggi BM25)${r.failed > 0 ? `, ${r.failed} errori` : ''}.`;
+          scanProgressText = finalIndexingMsg;
         }
       });
       await refreshLibrary();
+      if (finalIndexingMsg) {
+        pushToast(finalIndexingMsg, 'success');
+      }
     } catch (e) {
-      scanStatusText = `${lang === 'en' ? 'Scan error' : 'Errore scansione'}: ${e}`;
+      pushToast(`${lang === 'en' ? 'Scan error' : 'Errore scansione'}: ${e}`, 'error');
     } finally {
       scanning = false;
+      scanPaused = false;
+      scanProgressText = '';
     }
   }
 
@@ -1840,16 +2010,22 @@
   async function handleCopyPath(fileId: number) {
     const info = await api.getViewerDoc(fileId);
     await navigator.clipboard.writeText(info.abs_path);
+    pushToast(
+      lang === 'en' ? 'File path copied to clipboard' : 'Percorso file copiato negli appunti',
+      'success'
+    );
   }
 
   async function runRevealFileInFolder(fileId: number) {
     try {
       await api.revealFileInFolder(fileId);
     } catch (e) {
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Could not reveal file in folder: ${String(e)}`
-          : `Impossibile mostrare il file nella cartella: ${String(e)}`;
+          : `Impossibile mostrare il file nella cartella: ${String(e)}`,
+        'error'
+      );
     }
   }
 
@@ -1865,10 +2041,12 @@
         templateOverride ?? undefined
       );
     } catch (e) {
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Could not open external reader: ${String(e)}`
-          : `Impossibile aprire il lettore esterno: ${String(e)}`;
+          : `Impossibile aprire il lettore esterno: ${String(e)}`,
+        'error'
+      );
     }
   }
 
@@ -1876,7 +2054,10 @@
     const bib = await api.getDocumentBibtex(docId, metaFilter.collection_id ?? null);
     try {
       await navigator.clipboard.writeText(bib);
-      scanStatusText = `BibTeX copiato negli appunti (${docId})`;
+      pushToast(
+        lang === 'en' ? 'BibTeX copied to clipboard' : 'BibTeX copiato negli appunti',
+        'success'
+      );
     } catch {
       // Ignored if clipboard permission unavailable
     }
@@ -1910,12 +2091,14 @@
       const updated = await api.rebindSourceRoot(rootId, selected);
       unreachableBannerDismissed = false;
       await refreshLibrary();
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Folder "${updated.label}" relocated to ${updated.root_path}`
-          : `Cartella "${updated.label}" ricollegata in ${updated.root_path}`;
+          : `Cartella "${updated.label}" ricollegata in ${updated.root_path}`,
+        'success'
+      );
     } catch (e) {
-      scanStatusText = `Errore ricollegamento cartella: ${String(e)}`;
+      pushToast(`Errore ricollegamento cartella: ${String(e)}`, 'error');
     }
   }
 
@@ -1960,7 +2143,7 @@
     } catch (e) {
       const msg = String(e);
       backupError = msg;
-      scanStatusText = msg;
+      pushToast(msg, 'error');
     } finally {
       backupBusy = false;
     }
@@ -1992,7 +2175,7 @@
     } catch (e) {
       const msg = String(e);
       backupError = msg;
-      scanStatusText = msg;
+      pushToast(msg, 'error');
       return;
     } finally {
       backupDialogOpen = false;
@@ -2003,7 +2186,7 @@
       settings = await api.getUiSettings();
       const msg = formatBackupSuccessMsg(rep, true);
       backupNotice = msg;
-      scanStatusText = msg;
+      pushToast(msg, 'success');
     });
   }
 
@@ -2014,7 +2197,7 @@
       settings = await api.getUiSettings();
       const msg = formatBackupSuccessMsg(rep, false);
       backupNotice = msg;
-      scanStatusText = msg;
+      pushToast(msg, 'success');
     });
   }
 
@@ -2031,7 +2214,7 @@
     } catch (e) {
       const msg = String(e);
       backupError = msg;
-      scanStatusText = msg;
+      pushToast(msg, 'error');
       return;
     } finally {
       backupDialogOpen = false;
@@ -2046,11 +2229,11 @@
           ? `Backup verified (${rep.files_restored} files). Restarting Papero to complete restore…`
           : `Backup verificato (${rep.files_restored} file). Riavvio di Papero per completare il ripristino…`;
       backupNotice = msg;
-      scanStatusText = msg;
+      pushToast(msg, 'success');
     } catch (e) {
       const msg = String(e);
       backupError = msg;
-      scanStatusText = msg;
+      pushToast(msg, 'error');
       backupBusy = false;
     }
   }
@@ -2078,7 +2261,7 @@
 
     if (e.key === 'Escape') {
       if (commandPaletteOpen) commandPaletteOpen = false;
-      else if (collectionGraphModal) collectionGraphModal = null;
+      else if (citationGraphModal) citationGraphModal = null;
       else if (classicsModalOpen) classicsModalOpen = false;
       else if (collectionBibModal) collectionBibModal = null;
       else if (pendingDocSwitch) pendingDocSwitch = null;
@@ -2380,17 +2563,23 @@
     let lastRefreshUpdated = 0;
     let lastRefreshAt = 0;
     let refreshInFlight = false;
-    scanStatusText =
-      lang === 'en'
-        ? 'Starting bulk bibliographic metadata lookup…'
-        : 'Avvio scansione metadati bibliografici di tutti i documenti…';
+    bulkMetaProgress = {
+      label:
+        lang === 'en'
+          ? 'Fetching bibliographic metadata…'
+          : 'Scansione metadati bibliografici…',
+    };
     try {
       const summary = await api.fetchAllMetadata((ev) => {
         if (!ev.finished) {
-          scanStatusText =
-            lang === 'en'
-              ? `Metadata (${ev.current}/${ev.total}): "${ev.current_title}" — ${ev.updated} updated, ${ev.candidates} pending review…`
-              : `Metadati (${ev.current}/${ev.total}): «${ev.current_title}» — ${ev.updated} aggiornati, ${ev.candidates} da confermare…`;
+          bulkMetaProgress = {
+            label:
+              lang === 'en'
+                ? `Metadata (${ev.current}/${ev.total}): ${ev.current_title}`
+                : `Metadati (${ev.current}/${ev.total}): ${ev.current_title}`,
+            current: ev.current,
+            total: ev.total,
+          };
           const now = Date.now();
           if (
             !refreshInFlight &&
@@ -2408,20 +2597,25 @@
       }, true);
       await refreshLibrary();
       if (summary.cancelled) {
-        scanStatusText =
+        pushToast(
           lang === 'en'
-            ? `Metadata scan stopped (${summary.current}/${summary.total}): ${summary.updated} updated, ${summary.candidates} with candidates.`
-            : `Scansione metadati interrotta (${summary.current}/${summary.total}): ${summary.updated} aggiornati, ${summary.candidates} con candidati da confermare.`;
+            ? `Metadata scan stopped (${summary.current}/${summary.total}): ${summary.updated} updated, ${summary.candidates} pending review.`
+            : `Scansione metadati interrotta (${summary.current}/${summary.total}): ${summary.updated} aggiornati, ${summary.candidates} da confermare.`,
+          'warn'
+        );
       } else {
-        scanStatusText =
+        pushToast(
           lang === 'en'
-            ? `Metadata scan completed (${summary.total} docs): ${summary.updated} updated, ${summary.candidates} with candidates, ${summary.unchanged} unchanged${summary.failed > 0 ? `, ${summary.failed} errors` : ''}.`
-            : `Metadati completati (${summary.total} doc): ${summary.updated} aggiornati automaticamente, ${summary.candidates} con candidati da confermare, ${summary.unchanged} invariati${summary.failed > 0 ? `, ${summary.failed} errori` : ''}.`;
+            ? `Metadata completed (${summary.total} docs): ${summary.updated} updated, ${summary.candidates} pending review${summary.failed > 0 ? `, ${summary.failed} errors` : ''}.`
+            : `Metadati completati (${summary.total} doc): ${summary.updated} aggiornati, ${summary.candidates} da confermare${summary.failed > 0 ? `, ${summary.failed} errori` : ''}.`,
+          'success'
+        );
       }
     } catch (e) {
-      scanStatusText = `Errore scansione metadati: ${e}`;
+      pushToast(`Errore scansione metadati: ${e}`, 'error');
     } finally {
       fetchingBulkMeta = false;
+      bulkMetaProgress = null;
     }
   }
 
@@ -2458,12 +2652,17 @@
       const outPath = await saveFileDialog({ defaultPath, filters: [filter] });
       if (!outPath) return;
       await exportFn(docIds, outPath);
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Exported ${docIds.length} ${label} records to ${outPath}`
-          : `Esportati ${docIds.length} record ${label} in ${outPath}`;
+          : `Esportati ${docIds.length} record ${label} in ${outPath}`,
+        'success'
+      );
     } catch (e) {
-      scanStatusText = `${lang === 'en' ? `Export ${label} error` : `Errore esportazione ${label}`}: ${String(e)}`;
+      pushToast(
+        `${lang === 'en' ? `Export ${label} error` : `Errore esportazione ${label}`}: ${String(e)}`,
+        'error'
+      );
     }
   }
 
@@ -2498,13 +2697,18 @@
         format: fmt,
         targetDocumentId: selectedDocId,
       });
-      scanStatusText =
+      pushToast(
         lang === 'en'
           ? `Imported: ${report.matched_documents}/${report.total_entries} entries matched.`
-          : `Importati: ${report.matched_documents}/${report.total_entries} voci abbinate.`;
+          : `Importati: ${report.matched_documents}/${report.total_entries} voci abbinate.`,
+        'success'
+      );
       await refreshLibrary();
     } catch (e) {
-      scanStatusText = `${lang === 'en' ? 'Metadata import error' : 'Errore importazione metadati'}: ${String(e)}`;
+      pushToast(
+        `${lang === 'en' ? 'Metadata import error' : 'Errore importazione metadati'}: ${String(e)}`,
+        'error'
+      );
     }
   }
 
@@ -2513,7 +2717,12 @@
     try {
       const rep = await api.runDedupScan();
       await refreshDuplicates();
-      scanStatusText = `Verifica doppioni: ${rep.pairs_checked} coppie analizzate, ${rep.new_groups_created} nuovi gruppi.`;
+      pushToast(
+        lang === 'en'
+          ? `Duplicate scan: ${rep.pairs_checked} pairs checked, ${rep.new_groups_created} new groups.`
+          : `Verifica doppioni: ${rep.pairs_checked} coppie analizzate, ${rep.new_groups_created} nuovi gruppi.`,
+        'info'
+      );
     } finally {
       scanningDedup = false;
     }
@@ -2581,11 +2790,10 @@
       {activeLeftView}
       {pendingDuplicatesCount}
       {scanning}
-      {scanStatusText}
+      {scanPaused}
       totalDocsCount={allDocuments.length}
       {unresolvedMetaCount}
       {fetchingBulkMeta}
-      {embedProgress}
       {roots}
       {settings}
       {mlStatus}
@@ -2619,6 +2827,7 @@
       onStatementKindGroupChange={handleChangeStatementKindGroup}
       onToggleCatalog={() => layout.toggleCatalogCollapsed()}
       onOpenClassics={() => (classicsModalOpen = true)}
+      onOpenCatalogGraph={() => (citationGraphModal = { mode: 'catalog' })}
       onVerifiedFilterChange={handleVerifiedFilterChange}
       onSortByChange={handleSortByChange}
       onToggleSortDir={handleToggleSortDir}
@@ -2626,8 +2835,11 @@
       onToggleInspector={() => layout.toggleInspectorOpen()}
       onAddFolder={handleAddFolder}
       onRescan={handleRescan}
-      onControlRescan={(act) => api.controlRescan(act)}
-      onToggleEmbedPaused={handleToggleEmbedPaused}
+      onControlRescan={(act) => {
+        if (act === 'pause') scanPaused = true;
+        else if (act === 'resume') scanPaused = false;
+        return api.controlRescan(act);
+      }}
       onFetchAllMetadata={handleFetchAllMetadata}
       onCancelBulkMetadata={handleCancelBulkMetadata}
       onExportBibtex={handleExportBibtex}
@@ -2670,10 +2882,12 @@
           </button>
           <button
             type="button"
+            class="icon-close-btn"
             title={tr(lang, 'close')}
+            aria-label={tr(lang, 'close')}
             onclick={() => (unreachableBannerDismissed = true)}
           >
-            ✕
+            <Icon name="x" size={13} />
           </button>
         </div>
       </div>
@@ -2704,6 +2918,12 @@
             activeReadingStatus={metaFilter.reading_status ?? null}
             activeStarredOnly={Boolean(metaFilter.starred_only)}
             activeRecentOnly={Boolean(metaFilter.recent_only)}
+            quickViewCounts={{
+              all: allDocuments.length,
+              recent: catalogStats.recentCount,
+              reading: catalogStats.readingCount,
+              starred: catalogStats.starredCount,
+            }}
             {knnBusy}
             {clusteringBusy}
             onSelectMsc={(code) => applySidebarFilter({ msc_prefix: code })}
@@ -2718,7 +2938,8 @@
             onReorderCollections={handleReorderCollections}
             onConfigureCollectionBibSync={handleConfigureCollectionBibSync}
             onSyncCollectionBibNow={handleSyncCollectionBibNow}
-            onOpenCollectionGraph={(col) => (collectionGraphModal = col)}
+            onOpenCollectionGraph={(col) => (citationGraphModal = { mode: 'collection', collection: col })}
+            onOpenCatalogGraph={() => (citationGraphModal = { mode: 'catalog' })}
             onSaveCurrentView={handleSaveCurrentView}
             onApplySavedSearch={handleApplySavedSearch}
             onDeleteSavedSearch={handleDeleteSavedSearch}
@@ -2830,6 +3051,7 @@
                   {selectedDocId}
                   {selectedDocIds}
                   {collections}
+                  listFontSize={settings?.list_font_size ?? 'normal'}
                   workCategory={activeWorkCategory}
                   verifiedFilter={activeVerifiedFilter}
                   unverifiedCount={unverifiedDocsCount}
@@ -2914,7 +3136,7 @@
               }
             }}
             onAnnotationsChanged={refreshAnnotationsCount}
-            onStatusMessage={(msg) => (scanStatusText = msg)}
+            onStatusMessage={(msg) => pushToast(msg, 'info')}
           />
         </section>
 
@@ -3028,34 +3250,36 @@
             layout.inspectorOpen = true;
             requestSelectDocument(docId);
           }}
-          onStatusMessage={(msg) => (scanStatusText = msg)}
+          onStatusMessage={(msg) => pushToast(msg, 'info')}
           onClose={() => (classicsModalOpen = false)}
         />
       {/await}
     {/if}
 
-    {#if collectionGraphModal}
+    {#if citationGraphModal}
       {#await import('./lib/components/CollectionCitationGraphModal.svelte') then { default: CollectionCitationGraphModalComp }}
-        <CollectionCitationGraphModalComp
-          {lang}
-          collectionId={collectionGraphModal.id}
-          collectionName={collectionGraphModal.name}
-          onClose={() => (collectionGraphModal = null)}
-          onOpenDocument={(fid, docId, split = false) => {
-            const doc = catalogStats.byDocId.get(docId);
-            handleOpenLibraryDocFromCite(
-              {
-                document_id: docId,
-                file_id: fid,
-                title: doc?.title ?? `Doc #${docId}`,
-                authors_summary: doc?.authors_summary ?? '',
-                year: doc?.year ?? null,
-                source: 'graph',
-              },
-              split
-            );
-          }}
-        />
+        {#key citationGraphModal.mode === 'collection' ? `col-${citationGraphModal.collection.id}` : 'catalog'}
+          <CollectionCitationGraphModalComp
+            {lang}
+            collectionId={citationGraphModal.mode === 'collection' ? citationGraphModal.collection.id : null}
+            collectionName={citationGraphModal.mode === 'collection' ? citationGraphModal.collection.name : ''}
+            onClose={() => (citationGraphModal = null)}
+            onOpenDocument={(fid, docId, split = false) => {
+              const doc = catalogStats.byDocId.get(docId);
+              handleOpenLibraryDocFromCite(
+                {
+                  document_id: docId,
+                  file_id: fid,
+                  title: doc?.title ?? `Doc #${docId}`,
+                  authors_summary: doc?.authors_summary ?? '',
+                  year: doc?.year ?? null,
+                  source: 'graph',
+                },
+                split
+              );
+            }}
+          />
+        {/key}
       {/await}
     {/if}
 
@@ -3285,6 +3509,36 @@
         </div>
       {/if}
     {/if}
+
+    {#if !layout.zenMode}
+      <StatusBar
+        {lang}
+        visibleDocsCount={documents.length}
+        totalDocsCount={allDocuments.length}
+        rootsCount={roots.length}
+        offlineMode={settings ? !settings.network_lookups_enabled : false}
+        {scanning}
+        {scanPaused}
+        {scanProgressText}
+        {fetchingBulkMeta}
+        {bulkMetaProgress}
+        {ocrProgress}
+        {embedProgress}
+        onToggleScanPaused={() => {
+          scanPaused = !scanPaused;
+          void api.controlRescan(scanPaused ? 'pause' : 'resume');
+        }}
+        onControlRescan={(act) => {
+          if (act === 'cancel') scanPaused = false;
+          void api.controlRescan(act);
+        }}
+        onCancelBulkMetadata={handleCancelBulkMetadata}
+        onToggleEmbedPaused={handleToggleEmbedPaused}
+        onOpenCatalogGraph={() => (citationGraphModal = { mode: 'catalog' })}
+      />
+    {/if}
+
+    <ToastStack {toasts} onDismiss={dismissToast} onHoverChange={setToastHover} />
   </div>
 {/if}
 
@@ -3417,8 +3671,9 @@
   .consent-warn {
     padding: 8px 10px;
     border-radius: 8px;
-    background: rgba(245, 158, 11, 0.16);
-    border: 1px solid rgba(245, 158, 11, 0.45);
+    background: var(--warn-soft);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-text);
     font-size: 12px;
     line-height: 1.45;
   }
@@ -3438,9 +3693,17 @@
     justify-content: space-between;
     gap: 10px;
     padding: 6px 12px;
-    background: rgba(245, 158, 11, 0.14);
-    border-bottom: 1px solid rgba(217, 119, 6, 0.45);
+    background: var(--warn-soft);
+    border-bottom: 1px solid var(--warn-border);
     font-size: 12px;
+  }
+  .icon-close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
   }
   .unreachable-msg {
     min-width: 0;

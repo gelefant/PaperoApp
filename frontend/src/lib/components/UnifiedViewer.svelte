@@ -5,6 +5,7 @@
   import { save as saveFileDialog } from '@tauri-apps/plugin-dialog';
   import { api } from '../api';
   import { tr, type Lang } from '../i18n';
+  import Icon from './Icon.svelte';
   import { createPdfRangeTransport, loadPdfJs, type PdfJsModule } from '../pdfjsLoader';
   import {
     djvuSpansToPositionedItems,
@@ -3757,8 +3758,14 @@
             <div class="vp-row">
               <span class="vp-label">{tr(lang, 'rotationLabel')} {rotationDeg ? `(${rotationDeg}°)` : ''}</span>
               <div class="vp-seg">
-                <button type="button" onclick={() => rotateBy(-90)}>↺ −90°</button>
-                <button type="button" onclick={() => rotateBy(90)}>↻ +90°</button>
+                <button type="button" class="vp-icon-btn" onclick={() => rotateBy(-90)}>
+                  <Icon name="rotate-ccw" size={12} />
+                  <span>−90°</span>
+                </button>
+                <button type="button" class="vp-icon-btn" onclick={() => rotateBy(90)}>
+                  <Icon name="rotate-cw" size={12} />
+                  <span>+90°</span>
+                </button>
                 {#if rotationDeg !== 0}
                   <button type="button" onclick={() => rotateBy(-rotationDeg)}>0°</button>
                 {/if}
@@ -3833,7 +3840,10 @@
 
   {#if snipMode}
     <div class="snip-mode-banner" role="status">
-      <span>✂ {tr(lang, 'areaSnipBanner')}</span>
+      <span class="snip-banner-label">
+        <Icon name="scissors" size={13} />
+        <span>{tr(lang, 'areaSnipBanner')}</span>
+      </span>
       <button
         type="button"
         class="snip-banner-cancel"
@@ -3974,7 +3984,8 @@
                 onOpenLibraryDoc(matchedDoc, true);
               }}
             >
-              {tr(lang, 'openSideBySideBtn')}
+              <Icon name="columns" size={12} />
+              <span>{tr(lang, 'openSideBySideBtn')}</span>
             </button>
           </div>
         </div>
@@ -4466,7 +4477,7 @@
                           onpointermove={handleTextBoxTransformMove}
                           onpointerup={(e) => void handleTextBoxTransformUp(e, ann)}
                           onpointercancel={() => (boxTransform = null)}
-                        >⋮⋮</span>
+                        ><Icon name="grip-vertical" size={12} /></span>
 
                         <select
                           class="vtb-mini-select"
@@ -4531,14 +4542,14 @@
                             class="vtb-mini-btn primary"
                             title={tr(lang, 'save')}
                             onclick={() => void commitActiveTextBox()}
-                          >✓</button>
+                          ><Icon name="check" size={12} strokeWidth={2.3} /></button>
                         {:else}
                           <button
                             type="button"
                             class="vtb-mini-btn"
                             title={lang === 'en' ? 'Edit text' : 'Modifica testo'}
                             onclick={() => enterEditTextBox(ann)}
-                          >✎</button>
+                          ><Icon name="edit" size={12} /></button>
                         {/if}
                         <button
                           type="button"
@@ -4549,7 +4560,7 @@
                             if (selectedTextBoxId === ann.id) selectedTextBoxId = null;
                             void handleDeleteAnnotation(ann.id);
                           }}
-                        >🗑</button>
+                        ><Icon name="trash" size={12} /></button>
                       </div>
                     {/if}
                   </div>
@@ -4617,7 +4628,7 @@
                         onpointermove={handleTextBoxTransformMove}
                         onpointerup={(e) => void handleTextBoxTransformUp(e)}
                         onpointercancel={() => (boxTransform = null)}
-                      >⋮⋮</span>
+                      ><Icon name="grip-vertical" size={12} /></span>
 
                       <select
                         class="vtb-mini-select"
@@ -5579,10 +5590,16 @@
     font-weight: 700;
     padding: 1px 6px;
     border-radius: 999px;
-    background: rgba(16, 185, 129, 0.14);
-    color: #047857;
-    border: 1px solid rgba(16, 185, 129, 0.34);
+    background: var(--book-soft);
+    color: var(--book);
+    border: 1px solid var(--book-border);
     flex-shrink: 0;
+  }
+  .vp-icon-btn,
+  .snip-banner-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
   .lp-lib-title {
     font-size: 11px;

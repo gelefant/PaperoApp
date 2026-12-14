@@ -2,6 +2,7 @@
   import { onDestroy, onMount, untrack } from 'svelte';
   import { tr, type Lang } from '../i18n';
   import { shouldShowRowVerifyControl } from '../viewerUtils';
+  import Icon from './Icon.svelte';
   import type {
     CollectionView,
     DocumentListItem,
@@ -17,6 +18,7 @@
     selectedDocId: number | null;
     selectedDocIds?: number[];
     collections?: CollectionView[];
+    listFontSize?: string;
     workCategory?: WorkCategory;
     verifiedFilter?: VerifiedFilter;
     unverifiedCount?: number;
@@ -49,6 +51,7 @@
     selectedDocId,
     selectedDocIds = [],
     collections = [],
+    listFontSize = 'normal',
     workCategory = 'all',
     verifiedFilter = 'all',
     unverifiedCount,
@@ -147,14 +150,27 @@
   const showVerifyControl = $derived(shouldShowRowVerifyControl(verifiedFilter, unverifiedCount));
 
   const VIRTUALIZE_THRESHOLD = 80;
-  const ESTIMATED_ROW_HEIGHT = 50;
   const OVERSCAN_ROWS = 14;
+  const estimatedRowHeight = $derived(
+    listFontSize === 'dense' ? 32 : listFontSize === 'compact' ? 38 : 50
+  );
 
   let rowsEl: HTMLDivElement | undefined = $state();
   let scrollTop = $state(0);
   let viewportHeight = $state(640);
   let heightRevision = $state(0);
   const measuredHeights = new Map<number, number>();
+  let prevListFontSize = '';
+  $effect(() => {
+    const sz = listFontSize;
+    if (prevListFontSize && prevListFontSize !== sz) {
+      untrack(() => {
+        measuredHeights.clear();
+        heightRevision++;
+      });
+    }
+    prevListFontSize = sz;
+  });
   let scrollRafId: number | null = null;
   let measureRafId: number | null = null;
   const pendingMeasureNodes = new Map<number, HTMLElement>();
@@ -202,11 +218,12 @@
   const rowLayout = $derived.by(() => {
     const _rev = heightRevision;
     void _rev;
+    const est = estimatedRowHeight;
     const len = documents.length;
     const offsets = new Float64Array(len + 1);
     for (let i = 0; i < len; i++) {
       offsets[i + 1] =
-        offsets[i] + (measuredHeights.get(documents[i].document_id) ?? ESTIMATED_ROW_HEIGHT);
+        offsets[i] + (measuredHeights.get(documents[i].document_id) ?? est);
     }
     return { offsets, totalHeight: offsets[len] };
   });
@@ -406,7 +423,8 @@
           onclick={() =>
             onChangeVerifiedFilter?.(verifiedFilter === 'verified' ? 'all' : 'verified')}
         >
-          ✓ {tr(lang, 'filterVerified')}
+          <Icon name="check" size={11} />
+          <span>{tr(lang, 'filterVerified')}</span>
         </button>
       </div>
 
@@ -431,15 +449,9 @@
           onclick={() => onToggleSortDir?.()}
         >
           {#if sortDir === 'asc'}
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M8 13V3" />
-              <path d="m4.5 6.5 3.5-3.5 3.5 3.5" />
-            </svg>
+            <Icon name="arrow-up" size={13} />
           {:else}
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M8 3v10" />
-              <path d="m4.5 9.5 3.5 3.5 3.5-3.5" />
-            </svg>
+            <Icon name="arrow-down" size={13} />
           {/if}
         </button>
       </div>
@@ -474,19 +486,21 @@
             type="button"
             class="batch-btn ok"
             disabled={batchBusy}
-            title={lang === 'en' ? 'Mark selected as verified ✓' : 'Segna selezionati come verificati ✓'}
+            title={lang === 'en' ? 'Mark selected as verified' : 'Segna selezionati come verificati'}
+            aria-label={lang === 'en' ? 'Mark selected as verified' : 'Segna selezionati come verificati'}
             onclick={() => runBatch(() => onBatchSetVerified(selectedDocIds, true))}
           >
-            ✓
+            <Icon name="check" size={12} />
           </button>
           <button
             type="button"
             class="batch-btn"
             disabled={batchBusy}
             title={lang === 'en' ? 'Remove verified check from selected' : 'Rimuovi spunta verificato dai selezionati'}
+            aria-label={lang === 'en' ? 'Remove verified check' : 'Rimuovi spunta verificato'}
             onclick={() => runBatch(() => onBatchSetVerified(selectedDocIds, false))}
           >
-            ✓✕
+            <Icon name="x" size={12} />
           </button>
         {/if}
         {#if onBatchAddToCollection && collections.length > 0}
@@ -542,12 +556,13 @@
           type="button"
           class="batch-clear"
           title={lang === 'en' ? 'Clear selection' : 'Deseleziona'}
+          aria-label={lang === 'en' ? 'Clear selection' : 'Deseleziona'}
           onclick={() => {
             batchTagMode = 'none';
             onChangeSelectedDocIds?.([]);
           }}
         >
-          ✕
+          <Icon name="x" size={13} />
         </button>
       </div>
       {#if batchTagMode !== 'none'}
@@ -621,7 +636,7 @@
                   onToggleStarred(doc.document_id, !doc.is_starred);
                 }}
               >
-                {doc.is_starred ? '★' : '☆'}
+                <Icon name={doc.is_starred ? 'star-filled' : 'star'} size={13} />
               </button>
             {/if}
             {#if showVerifyControl}
@@ -642,10 +657,12 @@
                     onToggleVerified(doc.document_id, !doc.metadata_verified);
                   }}
                 >
-                  ✓
+                  <Icon name="check" size={11} strokeWidth={2.4} />
                 </button>
               {:else if doc.metadata_verified}
-                <span class="verified-dot" title={tr(lang, 'unmarkVerifiedTip')}>✓</span>
+                <span class="verified-dot" title={tr(lang, 'unmarkVerifiedTip')}>
+                  <Icon name="check" size={10} strokeWidth={2.5} />
+                </span>
               {/if}
             {/if}
             <span class="fmt-badge">{doc.format.toUpperCase()}</span>
@@ -653,9 +670,11 @@
               <span class="book-badge">{tr(lang, 'bookBadge')}</span>
             {/if}
             {#if doc.reading_status === 'reading'}
-              <span class="read-badge reading" title={tr(lang, 'statusReading')}>●</span>
+              <span class="read-dot reading" title={tr(lang, 'statusReading')}></span>
             {:else if doc.reading_status === 'read'}
-              <span class="read-badge read" title={tr(lang, 'statusRead')}>✓</span>
+              <span class="read-badge read" title={tr(lang, 'statusRead')}>
+                <Icon name="check" size={11} strokeWidth={2.4} />
+              </span>
             {/if}
             <span class="title-text">{doc.title}</span>
             {#if doc.msc_primary}
@@ -672,24 +691,26 @@
                   <button
                     class="msc-act ok"
                     title={lang === 'en' ? `Confirm MSC ${doc.msc_primary}` : `Conferma MSC ${doc.msc_primary}`}
+                    aria-label={lang === 'en' ? `Confirm MSC ${doc.msc_primary}` : `Conferma MSC ${doc.msc_primary}`}
                     onclick={(e) => {
                       e.stopPropagation();
                       onConfirmMsc(doc.document_id, doc.msc_primary);
                     }}
                   >
-                    ✓
+                    <Icon name="check" size={11} strokeWidth={2.2} />
                   </button>
                 {/if}
                 {#if onRejectMsc}
                   <button
                     class="msc-act no"
                     title={lang === 'en' ? 'Reject MSC proposal' : 'Rifiuta proposta MSC'}
+                    aria-label={lang === 'en' ? 'Reject MSC proposal' : 'Rifiuta proposta MSC'}
                     onclick={(e) => {
                       e.stopPropagation();
                       onRejectMsc(doc.document_id);
                     }}
                   >
-                    ✕
+                    <Icon name="x" size={11} strokeWidth={2.2} />
                   </button>
                 {/if}
               {:else}
@@ -790,6 +811,9 @@
     gap: 1px;
   }
   .seg-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     border: none;
     background: transparent;
     color: var(--text-muted);
@@ -804,12 +828,12 @@
     color: var(--text);
   }
   .seg-btn.active {
-    background: var(--accent);
-    color: #fff;
+    background: var(--accent-solid);
+    color: var(--accent-fg);
   }
   .seg-btn.verified-seg.active {
-    background: #16a34a;
-    color: #fff;
+    background: var(--success);
+    color: #ffffff;
   }
   .verify-btn {
     display: inline-flex;
@@ -822,8 +846,6 @@
     border: 1px solid var(--border);
     background: var(--bg);
     color: transparent;
-    font-size: 11px;
-    font-weight: 800;
     line-height: 1;
     cursor: pointer;
     flex-shrink: 0;
@@ -831,20 +853,20 @@
   }
   .doc-row:hover .verify-btn:not(.checked) {
     color: var(--text-muted);
-    border-color: #86efac;
+    border-color: var(--success-border);
   }
   .verify-btn:hover:not(.checked) {
-    color: #15803d !important;
-    border-color: #16a34a !important;
-    background: rgba(22, 163, 74, 0.1);
+    color: var(--success) !important;
+    border-color: var(--success) !important;
+    background: var(--success-soft);
   }
   .verify-btn.checked {
-    background: #16a34a;
-    border-color: #15803d;
-    color: #fff;
+    background: var(--success);
+    border-color: var(--success);
+    color: #ffffff;
   }
   .verify-btn.checked:hover {
-    background: #15803d;
+    filter: brightness(0.92);
   }
   .verified-dot {
     display: inline-flex;
@@ -853,10 +875,8 @@
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    background: #16a34a;
-    color: #fff;
-    font-size: 10px;
-    font-weight: 800;
+    background: var(--success);
+    color: #ffffff;
     flex-shrink: 0;
   }
   .sort-controls {
@@ -895,13 +915,13 @@
     color: var(--accent);
   }
   .book-badge {
-    font-size: 9.5px;
+    font-size: var(--list-badge-size);
     font-weight: 700;
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(16, 185, 129, 0.14);
-    color: #047857;
-    border: 1px solid rgba(16, 185, 129, 0.32);
+    background: var(--book-soft);
+    color: var(--book);
+    border: 1px solid var(--book-border);
     flex-shrink: 0;
   }
   .hint {
@@ -914,8 +934,8 @@
     contain: content;
   }
   .doc-row {
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
+    padding: var(--list-item-pad-y) var(--list-item-pad-x);
+    border-bottom: 1px solid var(--border-subtle);
     cursor: pointer;
   }
   .doc-row:hover {
@@ -925,9 +945,13 @@
     background: var(--accent-soft);
   }
   .doc-bib {
-    margin-top: 2px;
-    font-size: 11px;
-    color: var(--text);
+    margin-top: var(--list-item-gap);
+    font-size: var(--list-meta-size);
+    line-height: 1.25;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .doc-pages {
     color: var(--text-muted);
@@ -938,7 +962,9 @@
   .doc-title {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    font-size: var(--list-title-size);
+    line-height: var(--list-title-lh);
     font-weight: 500;
   }
   .title-text {
@@ -946,11 +972,12 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .open-row-btn {
     margin-left: auto;
-    font-size: 11px;
-    padding: 1px 7px;
+    font-size: var(--list-badge-size);
+    padding: 1px 6px;
     border-radius: 4px;
     flex-shrink: 0;
     opacity: 0.78;
@@ -961,74 +988,84 @@
     border-color: var(--accent);
   }
   .fmt-badge {
-    font-size: 10px;
+    font-size: var(--list-badge-size);
     font-weight: 700;
     padding: 1px 5px;
     border-radius: 4px;
     background: var(--accent-soft);
     color: var(--accent);
+    flex-shrink: 0;
   }
   .msc-badge {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10px;
+    font-size: var(--list-badge-size);
     font-weight: 700;
     padding: 1px 5px;
     border-radius: 4px;
-    background: #eef2ff;
-    color: #3730a3;
-    border: 1px solid #c7d2fe;
+    background: var(--indigo-soft);
+    color: var(--indigo);
+    border: 1px solid var(--indigo-border);
     flex-shrink: 0;
   }
   .msc-badge.proposed {
-    background: #fef3c7;
-    color: #92400e;
-    border: 1px dashed #d97706;
+    background: var(--warn-soft);
+    color: var(--warn-text);
+    border: 1px dashed var(--warn-border);
   }
   .msc-act {
-    border: 1px solid #d1d5db;
-    background: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
     border-radius: 4px;
-    padding: 0 4px;
-    font-size: 10px;
-    line-height: 1.4;
     cursor: pointer;
     flex-shrink: 0;
   }
   .msc-act.ok {
-    color: #15803d;
-    border-color: #86efac;
+    color: var(--success);
+    border-color: var(--success-border);
+    background: var(--success-soft);
   }
   .msc-act.no {
-    color: #b91c1c;
-    border-color: #fca5a5;
+    color: var(--danger);
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
   }
   .offline-badge {
-    font-size: 10px;
+    font-size: var(--list-badge-size);
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(217, 119, 6, 0.16);
-    color: var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn-text);
+    flex-shrink: 0;
   }
   .err-badge {
-    font-size: 10px;
+    font-size: var(--list-badge-size);
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(220, 38, 38, 0.16);
-    color: var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger-text);
+    flex-shrink: 0;
   }
   .scan-badge {
-    font-size: 10px;
+    font-size: var(--list-badge-size);
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(217, 119, 6, 0.14);
-    color: var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn-text);
+    flex-shrink: 0;
   }
   .ocr-badge {
-    font-size: 10px;
+    font-size: var(--list-badge-size);
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(22, 163, 74, 0.14);
-    color: #15803d;
+    background: var(--success-soft);
+    color: var(--success-text);
+    flex-shrink: 0;
   }
   .empty {
     padding: 20px;
@@ -1042,7 +1079,7 @@
     padding: 5px 7px;
     border-radius: 6px;
     background: var(--accent-soft);
-    border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+    border: 1px solid var(--accent-border);
   }
   .batch-count {
     font-size: 11px;
@@ -1051,6 +1088,9 @@
     margin-right: 4px;
   }
   .batch-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font-size: 11px;
     padding: 2px 7px;
     border-radius: 5px;
@@ -1060,8 +1100,9 @@
     cursor: pointer;
   }
   .batch-btn.ok {
-    color: #15803d;
-    border-color: #86efac;
+    color: var(--success);
+    border-color: var(--success-border);
+    background: var(--success-soft);
   }
   .batch-btn.active {
     border-color: var(--accent);
@@ -1074,13 +1115,15 @@
     border-radius: 5px;
   }
   .batch-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     margin-left: auto;
     border: none;
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
-    font-size: 12px;
-    padding: 0 4px;
+    padding: 2px 4px;
   }
   .batch-tag-form {
     display: flex;
@@ -1096,13 +1139,14 @@
     box-shadow: inset 3px 0 0 var(--accent);
   }
   .star-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border: none;
     background: transparent;
-    padding: 0 2px;
-    font-size: 13px;
-    line-height: 1;
+    padding: 1px;
     color: var(--text-muted);
-    opacity: 0.25;
+    opacity: 0.28;
     cursor: pointer;
     flex-shrink: 0;
   }
@@ -1111,17 +1155,23 @@
     opacity: 1;
   }
   .star-btn.starred {
-    color: #d97706;
+    color: var(--amber);
   }
-  .read-badge {
-    font-size: 9px;
-    font-weight: 800;
+  .read-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
     flex-shrink: 0;
   }
-  .read-badge.reading {
-    color: #2563eb;
+  .read-dot.reading {
+    background: var(--accent);
+  }
+  .read-badge {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
   }
   .read-badge.read {
-    color: #16a34a;
+    color: var(--success);
   }
 </style>

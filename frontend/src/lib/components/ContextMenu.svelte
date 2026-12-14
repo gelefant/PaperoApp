@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tr, type Lang } from '../i18n';
+  import Icon from './Icon.svelte';
   import type { CollectionView, ExternalReaderPreset } from '../types';
 
   export interface ContextTarget {
@@ -110,7 +111,8 @@
             onClose();
           }}
         >
-          ↳ {preset.label}
+          <Icon name="corner-down-right" size={12} />
+          <span>{preset.label}</span>
         </button>
       {/each}
 
@@ -123,7 +125,7 @@
           onclick={() => (collectionsOpen = !collectionsOpen)}
         >
           <span>{tr(lang, 'ctxAddToCollection')}</span>
-          <span>{collectionsOpen ? '▾' : '▸'}</span>
+          <Icon name={collectionsOpen ? 'chevron-down' : 'chevron-right'} size={13} />
         </button>
         {#if collectionsOpen}
           <div class="col-submenu">
@@ -138,7 +140,10 @@
                   onClose();
                 }}
               >
-                <span>{inCol ? '✓' : '+'} {col.name}</span>
+                <span class="col-item-name">
+                  <Icon name={inCol ? 'check' : 'plus'} size={12} />
+                  <span>{col.name}</span>
+                </span>
                 {#if col.bib_sync_enabled && col.bib_sync_path}
                   <span class="bib-pill">.bib</span>
                 {/if}
@@ -221,10 +226,10 @@
   .menu {
     position: fixed;
     width: 260px;
-    background: var(--bg-panel);
+    background: var(--surface-elevated);
     border: 1px solid var(--border);
     border-radius: 8px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    box-shadow: var(--shadow-md);
     padding: 5px;
     display: flex;
     flex-direction: column;
@@ -255,9 +260,18 @@
     overflow-y: auto;
   }
   .menu button.subitem {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     padding-left: 16px;
     color: var(--text-muted);
     font-size: 11px;
+  }
+  .col-item-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
   .menu button.col-item {
     display: flex;

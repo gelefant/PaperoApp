@@ -393,6 +393,7 @@ pub fn run() {
             commands::set_document_starred_cmd,
             commands::list_collections_cmd,
             commands::get_collection_citation_graph_cmd,
+            commands::get_catalog_citation_graph_cmd,
             commands::create_collection_cmd,
             commands::rename_collection_cmd,
             commands::delete_collection_cmd,

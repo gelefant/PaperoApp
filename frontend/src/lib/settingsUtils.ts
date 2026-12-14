@@ -88,6 +88,10 @@ export function sanitizeUiSettings(
       draft.ink_transcription_mode ?? fallback.ink_transcription_mode ?? 'system_ocr',
     ink_ocr_command: draft.ink_ocr_command?.trim() || null,
     check_updates_on_startup: draft.check_updates_on_startup ?? fallback.check_updates_on_startup ?? true,
+    list_font_size:
+      draft.list_font_size === 'compact' || draft.list_font_size === 'dense'
+        ? draft.list_font_size
+        : 'normal',
     llm_max_passages: coerceClampedInt(
       draft.llm_max_passages,
       1,

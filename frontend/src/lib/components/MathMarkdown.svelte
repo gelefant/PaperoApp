@@ -100,7 +100,7 @@
     margin: 0.45em 0;
     padding: 4px 10px;
     border-left: 3px solid var(--accent);
-    background: var(--bg-subtle, rgba(127, 127, 127, 0.08));
+    background: var(--bg-muted);
     border-radius: 0 4px 4px 0;
   }
 
@@ -108,7 +108,7 @@
     margin: 0.45em 0;
     padding: 8px 10px;
     border-radius: 6px;
-    background: var(--bg-subtle, rgba(127, 127, 127, 0.1));
+    background: var(--bg-muted);
     overflow-x: auto;
     font-size: 11.5px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -120,7 +120,7 @@
     font-size: 0.92em;
     padding: 1px 4px;
     border-radius: 3px;
-    background: var(--bg-subtle, rgba(127, 127, 127, 0.12));
+    background: var(--bg-muted);
   }
 
   .math-markdown :global(.mm-math-block) {

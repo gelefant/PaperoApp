@@ -195,9 +195,9 @@
     cursor: pointer;
   }
   .st-pill.active {
-    background: var(--accent);
-    color: #fff;
-    border-color: var(--accent);
+    background: var(--accent-solid);
+    color: var(--accent-fg);
+    border-color: transparent;
   }
   .stmt-empty {
     padding: 16px 10px;
@@ -247,16 +247,16 @@
     color: var(--accent);
   }
   .stmt-label.st-def {
-    color: #16a34a;
+    color: var(--success);
   }
   .stmt-label.st-rem {
-    color: #b45309;
+    color: var(--warn);
   }
   .stmt-label.st-ex {
-    color: #7c3aed;
+    color: var(--violet);
   }
   .stmt-label.st-conj {
-    color: #dc2626;
+    color: var(--danger);
   }
   .stmt-pg {
     font-size: 10.5px;

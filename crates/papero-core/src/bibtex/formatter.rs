@@ -15,6 +15,9 @@ pub enum BibtexKeyPattern {
     AuthorYearWord,
     /// `surnameyear` lowercase (e.g. `mumford1989`).
     AuthorLowerYear,
+    /// All surnames + 2-digit year for 1–2 authors (`BruniBrunoElefante25`),
+    /// otherwise author surname initials + 2-digit year (`BDE26`).
+    AuthorsShortYear,
 }
 
 impl BibtexKeyPattern {
@@ -23,6 +26,9 @@ impl BibtexKeyPattern {
             "author_year" | "cognomeanno" => Self::AuthorYear,
             "author_year_word" | "cognomeannoparola" => Self::AuthorYearWord,
             "author_lower_year" | "cognomeanno_lower" => Self::AuthorLowerYear,
+            "authors_short_year" | "cognomeanno_smart" | "authors_initials_year2" => {
+                Self::AuthorsShortYear
+            }
             _ => Self::MrDefault,
         }
     }
@@ -33,6 +39,7 @@ impl BibtexKeyPattern {
             Self::AuthorYear => "author_year",
             Self::AuthorYearWord => "author_year_word",
             Self::AuthorLowerYear => "author_lower_year",
+            Self::AuthorsShortYear => "authors_short_year",
         }
     }
 }
@@ -155,6 +162,70 @@ fn first_significant_title_word(title: &str) -> String {
     }
 }
 
+fn pascal_surname_token(family_name: &str) -> String {
+    let norm = normalize_math_text(family_name);
+    let mut out = String::new();
+    for part in norm.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut cs = part.chars();
+        if let Some(first) = cs.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(cs.as_str());
+        }
+    }
+    out
+}
+
+fn author_surname_initial(family_name: &str) -> Option<char> {
+    let norm = normalize_math_text(family_name);
+    norm.chars()
+        .find(|c| c.is_ascii_alphabetic())
+        .or_else(|| norm.chars().find(|c| c.is_ascii_alphanumeric()))
+        .map(|c| c.to_ascii_uppercase())
+}
+
+fn authors_short_year_base(rec: &BibliographicRecord) -> String {
+    let primary_authors: Vec<&str> = rec
+        .authors
+        .iter()
+        .filter(|a| a.role == "author" && !a.family_name.trim().is_empty())
+        .map(|a| a.family_name.as_str())
+        .collect();
+    let surnames: Vec<&str> = if !primary_authors.is_empty() {
+        primary_authors
+    } else {
+        rec.authors
+            .iter()
+            .filter(|a| !a.family_name.trim().is_empty())
+            .map(|a| a.family_name.as_str())
+            .collect()
+    };
+
+    if surnames.is_empty() {
+        return "Papero".to_string();
+    }
+
+    let base: String = if surnames.len() <= 2 {
+        surnames
+            .iter()
+            .map(|s| pascal_surname_token(s))
+            .collect::<String>()
+    } else {
+        surnames
+            .iter()
+            .filter_map(|s| author_surname_initial(s))
+            .collect::<String>()
+    };
+
+    if base.is_empty() {
+        "Papero".to_string()
+    } else {
+        base
+    }
+}
+
 /// Computes a citation key according to `pattern`.
 pub fn compute_citation_key(rec: &BibliographicRecord, pattern: BibtexKeyPattern) -> String {
     match pattern {
@@ -187,6 +258,13 @@ pub fn compute_citation_key(rec: &BibliographicRecord, pattern: BibtexKeyPattern
             let base = first_author_key_token(rec, false);
             match rec.year {
                 Some(y) => format!("{base}{y}"),
+                None => base,
+            }
+        }
+        BibtexKeyPattern::AuthorsShortYear => {
+            let base = authors_short_year_base(rec);
+            match rec.year {
+                Some(y) => format!("{base}{:02}", y.rem_euclid(100)),
                 None => base,
             }
         }
@@ -737,5 +815,101 @@ MRREVIEWER = {Constantin Udri{\\c{s}}te},
         assert!(blx.contains("DATE = {1975},"));
         assert!(blx.contains("EPRINT = {2301.12345},"));
         assert!(blx.contains("EPRINTTYPE = {arXiv},"));
+    }
+
+    #[test]
+    fn authors_short_year_uses_full_surnames_for_1_or_2_and_initials_for_3_plus() {
+        // 1 author with compound surname
+        let rec_one = BibliographicRecord {
+            authors: vec![BibliographicAuthor {
+                family_name: "Bruni Bruno".into(),
+                given_name: "L.".into(),
+                role: "author".into(),
+            }],
+            year: Some(2025),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_citation_key(&rec_one, BibtexKeyPattern::AuthorsShortYear),
+            "BruniBruno25"
+        );
+
+        // 2 authors: Bruni Bruno & Elefante (2025) -> BruniBrunoElefante25
+        let rec_two = BibliographicRecord {
+            authors: vec![
+                BibliographicAuthor {
+                    family_name: "Bruni Bruno".into(),
+                    given_name: "L.".into(),
+                    role: "author".into(),
+                },
+                BibliographicAuthor {
+                    family_name: "Elefante".into(),
+                    given_name: "G.".into(),
+                    role: "author".into(),
+                },
+            ],
+            year: Some(2025),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_citation_key(&rec_two, BibtexKeyPattern::AuthorsShortYear),
+            "BruniBrunoElefante25"
+        );
+
+        // 3 authors: Bruni Bruno, De Marchi, Elefante (2026) -> BDE26
+        let rec_three = BibliographicRecord {
+            authors: vec![
+                BibliographicAuthor {
+                    family_name: "Bruni Bruno".into(),
+                    given_name: "L.".into(),
+                    role: "author".into(),
+                },
+                BibliographicAuthor {
+                    family_name: "De Marchi".into(),
+                    given_name: "S.".into(),
+                    role: "author".into(),
+                },
+                BibliographicAuthor {
+                    family_name: "Elefante".into(),
+                    given_name: "G.".into(),
+                    role: "author".into(),
+                },
+            ],
+            year: Some(2026),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_citation_key(&rec_three, BibtexKeyPattern::AuthorsShortYear),
+            "BDE26"
+        );
+
+        // Leading-zero 2-digit year (2005 -> 05) and diacritics folding
+        let rec_zero = BibliographicRecord {
+            authors: vec![
+                BibliographicAuthor {
+                    family_name: "Erdős".into(),
+                    given_name: "P.".into(),
+                    role: "author".into(),
+                },
+                BibliographicAuthor {
+                    family_name: "Rényi".into(),
+                    given_name: "A.".into(),
+                    role: "author".into(),
+                },
+            ],
+            year: Some(2005),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_citation_key(&rec_zero, BibtexKeyPattern::AuthorsShortYear),
+            "ErdosRenyi05"
+        );
+
+        // Missing year & empty authors fallback
+        let rec_empty = BibliographicRecord::default();
+        assert_eq!(
+            compute_citation_key(&rec_empty, BibtexKeyPattern::AuthorsShortYear),
+            "Papero"
+        );
     }
 }

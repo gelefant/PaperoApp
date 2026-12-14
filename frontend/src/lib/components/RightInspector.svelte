@@ -3,6 +3,7 @@
   import { api } from '../api';
   import { tr, type Lang } from '../i18n';
   import { hasMathDelimiters } from '../katexLoader';
+  import Icon from './Icon.svelte';
   import type {
     CollectionView,
     DocumentMetadataView,
@@ -673,7 +674,9 @@
 <aside class="inspector">
   <div class="inspector-header">
     <strong>{tr(lang, 'inspectorTitle')}</strong>
-    <button type="button" class="close-btn" onclick={onClose} title={tr(lang, 'close')}>✕</button>
+    <button type="button" class="close-btn" onclick={onClose} title={tr(lang, 'close')} aria-label={tr(lang, 'close')}>
+      <Icon name="x" size={14} />
+    </button>
   </div>
 
   {#if loading}
@@ -713,7 +716,8 @@
           onclick={onCancelFetch}
           title={lang === 'en' ? 'Cancel active online lookup' : 'Interrompi subito la ricerca online in corso'}
         >
-          {tr(lang, 'stopBtn')}
+          <Icon name="x" size={12} />
+          <span>{tr(lang, 'stopBtn')}</span>
         </button>
       {/if}
       <button type="button" onclick={handleCopyBibtexClick}>
@@ -819,13 +823,16 @@
             class:starred={Boolean(meta.is_starred)}
             onclick={() => onSetStarred(meta.document_id, !meta.is_starred)}
           >
-            {meta.is_starred
-              ? lang === 'en'
-                ? '★ Starred'
-                : '★ Preferito'
-              : lang === 'en'
-                ? '☆ Star'
-                : '☆ Preferito'}
+            <Icon name={meta.is_starred ? 'star-filled' : 'star'} size={13} />
+            <span>
+              {meta.is_starred
+                ? lang === 'en'
+                  ? 'Starred'
+                  : 'Preferito'
+                : lang === 'en'
+                  ? 'Star'
+                  : 'Preferito'}
+            </span>
           </button>
         {/if}
       </div>
@@ -1010,7 +1017,11 @@
               ? 'Save edits and mark metadata as checked and verified'
               : 'Salva eventuali modifiche e segna subito i metadati come controllati e corretti'}
         >
-          <span class="verify-box">{meta.metadata_verified ? '✓' : ''}</span>
+          <span class="verify-box">
+            {#if meta.metadata_verified}
+              <Icon name="check" size={11} strokeWidth={2.5} />
+            {/if}
+          </span>
           <span>
             {meta.metadata_verified
               ? lang === 'en'
@@ -1031,15 +1042,19 @@
               ? 'Mark this document as verified and advance to the next unchecked item'
               : 'Segna questo documento come controllato e passa subito al prossimo non checkato'}
           >
-            {lang === 'en' ? '✓ + Next →' : '✓ + Prossimo →'}
+            <Icon name="check" size={12} strokeWidth={2.3} />
+            <span>{lang === 'en' ? '+ Next →' : '+ Prossimo →'}</span>
           </button>
         {/if}
       </div>
       {#if meta.metadata_verified}
         <div class="verify-lock-note">
-          {lang === 'en'
-            ? '🔒 Metadata verified: automatic lookups will not modify it (uncheck ✓ to search again).'
-            : '🔒 Metadati confermati: la ricerca automatica non li modificherà (rimuovi la spunta ✓ per cercare di nuovo).'}
+          <Icon name="lock" size={12} />
+          <span>
+            {lang === 'en'
+              ? 'Metadata verified: automatic lookups will not modify it (uncheck to search again).'
+              : 'Metadati confermati: la ricerca automatica non li modificherà (rimuovi la spunta per cercare di nuovo).'}
+          </span>
         </div>
       {/if}
     {/if}
@@ -1052,8 +1067,11 @@
       <div class="lock-summary">
         {#if lockedFields.length > 0}
           <span class="lock-pill" title={lockedFields.join(', ')}>
-            🔒 {lockedFields.length}
-            {lang === 'en' ? 'locked' : lockedFields.length === 1 ? 'bloccato' : 'bloccati'}
+            <Icon name="lock" size={11} />
+            <span>
+              {lockedFields.length}
+              {lang === 'en' ? 'locked' : lockedFields.length === 1 ? 'bloccato' : 'bloccati'}
+            </span>
           </span>
           <button
             type="button"
@@ -1072,8 +1090,8 @@
             class="unlock-all-btn clear-unlocked-btn"
             onclick={handleClearUnlockedFields}
             title={lang === 'en'
-              ? 'Clear all unlocked fields while keeping locked 🔒 fields intact'
-              : 'Svuota tutti i campi non bloccati lasciando intatti i campi bloccati 🔒'}
+              ? 'Clear all unlocked fields while keeping locked fields intact'
+              : 'Svuota tutti i campi non bloccati lasciando intatti i campi bloccati'}
           >
             {lang === 'en' ? 'Clear unlocked' : 'Pulisci non bloccati'}
           </button>
@@ -1104,7 +1122,8 @@
               ? 'Dismiss these candidates, keep your Title/Authors, and mark metadata verified'
               : 'Ignora questi candidati errati, mantieni il tuo Titolo/Autore e segna i metadati come controllati'}
           >
-            {lang === 'en' ? '✓ Keep my data' : '✓ Tieni i miei dati'}
+            <Icon name="check" size={12} />
+            <span>{lang === 'en' ? 'Keep my data' : 'Tieni i miei dati'}</span>
           </button>
         </div>
         {#each meta.pending_candidates as cand (cand.id)}
@@ -1183,7 +1202,7 @@
               ? 'Unlocked field: may be filled by automatic lookup. Click to lock.'
               : 'Campo libero: verrà compilato dalla ricerca automatica. Clicca per bloccare.'}
         >
-          {isLocked(field) ? '🔒' : '🔓'}
+          <Icon name={isLocked(field) ? 'lock' : 'unlock'} size={12} />
         </button>
       </div>
     {/snippet}
@@ -1256,9 +1275,9 @@
           {:else}
             <span>
               {#if lang === 'en'}
-                Enter <strong>Title</strong> and/or <strong>Authors</strong> above: they will be locked 🔒 and the remaining fields fetched online.
+                Enter <strong>Title</strong> and/or <strong>Authors</strong> above: they will be locked and the remaining fields fetched online.
               {:else}
-                Scrivi <strong>Titolo</strong> e/o <strong>Autori</strong> qui sopra: verranno bloccati 🔒 e il resto sarà cercato online.
+                Scrivi <strong>Titolo</strong> e/o <strong>Autori</strong> qui sopra: verranno bloccati e il resto sarà cercato online.
               {/if}
             </span>
           {/if}
@@ -1284,17 +1303,20 @@
             ? 'Search by title keywords and/or author; when checked above, also updates Title, Authors, and official BibTeX'
             : "Cerca per parole contenute nel titolo (anche senza sottotitolo o con ':' / '-') e/o per autore; se la spunta sopra è attiva aggiorna anche titolo, autori e BibTeX ufficiale"}
         >
-          {fetchingOnline
-            ? lang === 'en'
-              ? 'Searching…'
-              : 'Ricerca in corso…'
-            : overwriteQueryFields
-              ? lang === 'en'
-                ? '🔍 Search by title/author'
-                : '🔍 Cerca per titolo/autore'
-              : lang === 'en'
-                ? '🔍 Lock & fetch remaining'
-                : '🔍 Blocca e cerca il resto'}
+          {#if fetchingOnline}
+            <span>{lang === 'en' ? 'Searching…' : 'Ricerca in corso…'}</span>
+          {:else}
+            <Icon name="search" size={13} />
+            <span>
+              {overwriteQueryFields
+                ? lang === 'en'
+                  ? 'Search by title/author'
+                  : 'Cerca per titolo/autore'
+                : lang === 'en'
+                  ? 'Lock & fetch remaining'
+                  : 'Blocca e cerca il resto'}
+            </span>
+          {/if}
         </button>
       </div>
 
@@ -1477,7 +1499,7 @@
         </button>
         <button
           type="button"
-          class="save-btn"
+          class="save-btn icon-label-btn"
           disabled={
             saving ||
             fetchingOnline ||
@@ -1487,8 +1509,8 @@
           onclick={handleGuidedFetchClick}
           title={meta.metadata_verified
             ? lang === 'en'
-              ? 'Metadata verified: uncheck ✓ before searching online'
-              : 'Metadati confermati: rimuovi la spunta ✓ prima di cercare online'
+              ? 'Metadata verified: uncheck before searching online'
+              : 'Metadati confermati: rimuovi la spunta prima di cercare online'
             : overwriteQueryFields
               ? lang === 'en'
                 ? 'Search by title/author and overwrite with official metadata'
@@ -1497,13 +1519,16 @@
                 ? 'Save locked fields, clear remaining, and fetch online'
                 : 'Salva i campi bloccati, azzera i restanti e cerca online'}
         >
-          {overwriteQueryFields
-            ? lang === 'en'
-              ? '🔍 Search by title/author'
-              : '🔍 Cerca per titolo/autore'
-            : lang === 'en'
-              ? '🔍 Lock & fetch remaining'
-              : '🔍 Blocca e cerca il resto'}
+          <Icon name="search" size={13} />
+          <span>
+            {overwriteQueryFields
+              ? lang === 'en'
+                ? 'Search by title/author'
+                : 'Cerca per titolo/autore'
+              : lang === 'en'
+                ? 'Lock & fetch remaining'
+                : 'Blocca e cerca il resto'}
+          </span>
         </button>
       </div>
     </form>
@@ -1613,15 +1638,20 @@
     background: var(--bg-muted);
   }
   .verify-banner.verified {
-    border-color: rgba(22, 163, 74, 0.45);
-    background: rgba(22, 163, 74, 0.11);
+    border-color: var(--success-border);
+    background: var(--success-soft);
   }
   .verify-lock-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
     font-size: 11px;
-    color: #15803d;
-    background: rgba(22, 163, 74, 0.08);
+    color: var(--success-text);
+    background: var(--success-soft);
+    border: 1px solid var(--success-border);
     border-radius: 5px;
-    padding: 4px 8px;
+    padding: 5px 8px;
+    line-height: 1.35;
   }
   .verify-main-btn {
     display: inline-flex;
@@ -1637,7 +1667,7 @@
     text-align: left;
   }
   .verify-main-btn.verified {
-    color: #15803d;
+    color: var(--success-text);
   }
   .verify-box {
     display: inline-flex;
@@ -1648,33 +1678,34 @@
     border-radius: 4px;
     border: 1.5px solid var(--text-muted);
     background: var(--bg-panel);
-    font-size: 11px;
-    font-weight: 800;
-    color: #fff;
+    color: #ffffff;
     flex-shrink: 0;
   }
   .verify-main-btn:hover .verify-box {
-    border-color: #16a34a;
+    border-color: var(--success);
   }
   .verify-main-btn.verified .verify-box {
-    border-color: #15803d;
-    background: #16a34a;
+    border-color: var(--success);
+    background: var(--success);
   }
   .verify-next-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 11px;
     font-weight: 600;
     padding: 3px 8px;
     border-radius: 5px;
-    border: 1px solid #16a34a;
-    background: rgba(22, 163, 74, 0.12);
-    color: #15803d;
+    border: 1px solid var(--success-border);
+    background: var(--success-soft);
+    color: var(--success-text);
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
   }
   .verify-next-btn:hover:not(:disabled) {
-    background: #16a34a;
-    color: #fff;
+    background: var(--success);
+    color: #ffffff;
   }
   .source-row {
     display: flex;
@@ -1691,6 +1722,9 @@
     gap: 5px;
   }
   .lock-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     background: var(--bg-muted);
     padding: 1px 6px;
     border-radius: 4px;
@@ -1710,9 +1744,9 @@
     background: var(--bg-muted);
   }
   .clear-unlocked-btn:hover {
-    border-color: rgba(220, 38, 38, 0.5);
-    color: #b91c1c;
-    background: rgba(220, 38, 38, 0.08);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
+    background: var(--danger-soft);
   }
   .notice {
     padding: 5px 8px;
@@ -1723,9 +1757,9 @@
   .error-notice {
     padding: 5px 8px;
     border-radius: 4px;
-    border: 1px solid rgba(220, 38, 38, 0.45);
-    background: rgba(220, 38, 38, 0.12);
-    color: #b91c1c;
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--danger-text);
     font-size: 11px;
   }
   .proposal-banner {
@@ -1734,10 +1768,10 @@
     justify-content: space-between;
     gap: 6px;
     padding: 6px 8px;
-    border-radius: 5px;
-    border: 1px dashed #d97706;
-    background: #fef3c7;
-    color: #92400e;
+    border-radius: 6px;
+    border: 1px dashed var(--warn-border);
+    background: var(--warn-soft);
+    color: var(--warn-text);
     font-size: 11.5px;
   }
   .prop-actions {
@@ -1745,21 +1779,29 @@
     gap: 4px;
   }
   .mini-ok {
-    border: 1px solid #16a34a;
-    background: #dcfce7;
-    color: #166534;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--success-border);
+    background: var(--success-soft);
+    color: var(--success-text);
     border-radius: 4px;
     padding: 2px 7px;
     font-size: 11px;
+    font-weight: 600;
     cursor: pointer;
   }
   .mini-no {
-    border: 1px solid #dc2626;
-    background: #fee2e2;
-    color: #991b1b;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--danger-text);
     border-radius: 4px;
     padding: 2px 7px;
     font-size: 11px;
+    font-weight: 600;
     cursor: pointer;
   }
   .tax-box {
@@ -1890,21 +1932,27 @@
     gap: 4px;
   }
   .lock-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 18px;
     border: none;
     background: transparent;
-    padding: 0 3px;
-    font-size: 11px;
-    line-height: 1.2;
+    padding: 0;
+    color: var(--text-muted);
     cursor: pointer;
-    opacity: 0.45;
-    border-radius: 3px;
+    opacity: 0.52;
+    border-radius: 4px;
   }
   .lock-toggle:hover {
-    opacity: 0.9;
+    opacity: 1;
+    color: var(--text);
     background: var(--bg-muted);
   }
   .lock-toggle.locked {
     opacity: 1;
+    color: var(--accent);
     background: var(--accent-soft);
   }
   .guided-box {
@@ -1932,21 +1980,32 @@
     margin-top: 2px;
   }
   .guided-overwrite-row span {
-    color: var(--text-main, inherit) !important;
+    color: var(--text) !important;
     font-size: 11px;
     line-height: 1.3;
   }
   .guided-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     align-self: flex-start;
     font-weight: 600;
     padding: 4px 10px;
     border-radius: 5px;
-    border: 1px solid var(--accent, #2563eb);
+    border: 1px solid var(--accent-border);
     background: var(--bg-panel);
+    color: var(--text);
     cursor: pointer;
   }
   .guided-btn:hover:not(:disabled) {
-    filter: brightness(0.97);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .icon-label-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
   }
   .two-col {
     display: grid;
@@ -2013,14 +2072,17 @@
     padding: 3px 6px;
   }
   .star-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     font-size: 11.5px;
     padding: 3px 8px;
     border-radius: 5px;
   }
   .star-toggle-btn.starred {
-    border-color: #d97706;
-    background: rgba(245, 158, 11, 0.14);
-    color: #b45309;
+    border-color: var(--amber-border);
+    background: var(--amber-soft);
+    color: var(--amber);
     font-weight: 600;
   }
   .pub-notice-banner {
@@ -2030,8 +2092,8 @@
     gap: 6px;
     padding: 6px 8px;
     border-radius: 6px;
-    border: 1px solid rgba(16, 185, 129, 0.4);
-    background: rgba(16, 185, 129, 0.1);
+    border: 1px solid var(--book-border);
+    background: var(--book-soft);
     font-size: 11px;
   }
   .pub-notice-text {

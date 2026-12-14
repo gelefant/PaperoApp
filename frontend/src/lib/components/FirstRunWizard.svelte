@@ -383,9 +383,9 @@
     gap: 4px;
   }
   .lang-switch button.active {
-    background: var(--accent);
-    color: #fff;
-    border-color: var(--accent);
+    background: var(--accent-solid);
+    color: var(--accent-fg);
+    border-color: transparent;
   }
   .steps-bar {
     display: flex;
@@ -402,8 +402,8 @@
     font-size: 11px;
   }
   .step-pill.active {
-    background: var(--accent);
-    color: #fff;
+    background: var(--accent-solid);
+    color: var(--accent-fg);
   }
   .step-pill.done {
     background: var(--accent-soft);

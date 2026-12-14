@@ -102,5 +102,13 @@ describe('settingsUtils & appVersion', () => {
     expect(clean.llm_max_passages).toBe(1);
     expect(clean.llm_max_input_tokens).toBe(3500);
     expect(clean.llm_max_output_tokens).toBe(1024);
+    expect(clean.list_font_size).toBe('normal');
+  });
+
+  it('normalizes list_font_size density values cleanly', () => {
+    const base = makeBaseSettings();
+    expect(sanitizeUiSettings({ ...base, list_font_size: 'compact' }, base).list_font_size).toBe('compact');
+    expect(sanitizeUiSettings({ ...base, list_font_size: 'dense' }, base).list_font_size).toBe('dense');
+    expect(sanitizeUiSettings({ ...base, list_font_size: 'invalid' }, base).list_font_size).toBe('normal');
   });
 });

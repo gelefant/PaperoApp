@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { tr, type Lang } from '../i18n';
+  import Icon, { type IconName } from './Icon.svelte';
   import type { CollectionView, DocumentListItem, SavedSearchView } from '../types';
 
   export interface PaletteAction {
@@ -54,6 +55,7 @@
     label: string;
     sub?: string;
     badge?: string;
+    badgeIcon?: IconName;
     exec: () => void;
   }
 
@@ -119,7 +121,7 @@
           group: tr(lang, 'savedViewsSection'),
           label: sv.name,
           sub: sv.query_text || undefined,
-          badge: sv.search_mode === 'content' ? '⌕' : '⛃',
+          badgeIcon: sv.search_mode === 'content' ? 'search' : 'database',
           exec: () => {
             onClose();
             onApplySavedSearch(sv);
@@ -257,7 +259,11 @@
                   <span class="cp-row-sub">{row.sub}</span>
                 {/if}
               </div>
-              {#if row.badge}
+              {#if row.badgeIcon}
+                <span class="cp-row-badge cp-row-icon-badge">
+                  <Icon name={row.badgeIcon} size={12} />
+                </span>
+              {:else if row.badge}
                 <span class="cp-row-badge">{row.badge}</span>
               {/if}
             </button>
@@ -373,6 +379,9 @@
     white-space: nowrap;
   }
   .cp-row-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font-size: 10px;
     font-weight: 600;
     padding: 2px 6px;
