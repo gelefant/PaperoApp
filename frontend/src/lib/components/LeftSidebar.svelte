@@ -219,6 +219,20 @@
     if (colMenu) colMenu = null;
   }
 
+  function runCollectionMenuAction(fn: (col: CollectionView, idx: number) => void) {
+    const snap = colMenu;
+    colMenu = null;
+    if (!snap) return;
+    fn(snap.col, snap.idx);
+  }
+
+  function focusOnMount(node: HTMLInputElement) {
+    queueMicrotask(() => {
+      node.focus();
+      node.select();
+    });
+  }
+
   function toggleMscExpand(code: string) {
     expandedMsc = { ...expandedMsc, [code]: !expandedMsc[code] };
   }
@@ -518,6 +532,7 @@
                       >
                         <input
                           type="text"
+                          use:focusOnMount
                           bind:value={editingCollectionName}
                           onkeydown={(e) => e.key === 'Escape' && (editingCollectionId = null)}
                         />
@@ -632,7 +647,13 @@
                       <button
                         class="twist-btn"
                         onclick={() => toggleMscExpand(node.code)}
-                        aria-label={isOpen ? 'Comprimi sottoclassi' : 'Espandi sottoclassi'}
+                        aria-label={isOpen
+                          ? lang === 'en'
+                            ? 'Collapse subclasses'
+                            : 'Comprimi sottoclassi'
+                          : lang === 'en'
+                            ? 'Expand subclasses'
+                            : 'Espandi sottoclassi'}
                       >
                         <Icon name={isOpen ? 'chevron-down' : 'chevron-right'} size={11} />
                       </button>
@@ -739,6 +760,7 @@
                     >
                       <input
                         type="text"
+                        use:focusOnMount
                         bind:value={editingClusterLabel}
                         onkeydown={(e) => {
                           if (e.key === 'Escape') editingClusterId = null;
@@ -845,8 +867,6 @@
 {/if}
 
 {#if colMenu}
-  {@const activeCol = colMenu.col}
-  {@const activeIdx = colMenu.idx}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -856,29 +876,29 @@
     style={`left:${colMenu.x}px; top:${colMenu.y}px;`}
     onclick={(e) => e.stopPropagation()}
   >
-    {#if onOpenCollectionGraph && activeCol.document_count > 0}
+    {#if onOpenCollectionGraph && colMenu.col.document_count > 0}
       <button
         type="button"
         class="col-ctx-item"
         role="menuitem"
-        onclick={() => {
-          closeCollectionMenu();
-          onOpenCollectionGraph(activeCol);
-        }}
+        onclick={() =>
+          runCollectionMenuAction((col) => {
+            onOpenCollectionGraph(col);
+          })}
       >
         <Icon name="graph" size={14} />
         <span>{lang === 'en' ? 'Citation graph' : 'Grafo citazioni'}</span>
       </button>
     {/if}
-    {#if onSyncCollectionBibNow && activeCol.bib_sync_enabled && activeCol.bib_sync_path}
+    {#if onSyncCollectionBibNow && colMenu.col.bib_sync_enabled && colMenu.col.bib_sync_path}
       <button
         type="button"
         class="col-ctx-item"
         role="menuitem"
-        onclick={() => {
-          closeCollectionMenu();
-          void onSyncCollectionBibNow(activeCol);
-        }}
+        onclick={() =>
+          runCollectionMenuAction((col) => {
+            void onSyncCollectionBibNow(col);
+          })}
       >
         <Icon name="refresh" size={14} />
         <span>{lang === 'en' ? 'Sync .bib now' : 'Sincronizza .bib ora'}</span>
@@ -889,14 +909,14 @@
         type="button"
         class="col-ctx-item"
         role="menuitem"
-        onclick={() => {
-          closeCollectionMenu();
-          void onConfigureCollectionBibSync(activeCol);
-        }}
+        onclick={() =>
+          runCollectionMenuAction((col) => {
+            void onConfigureCollectionBibSync(col);
+          })}
       >
         <Icon name="braces" size={14} />
         <span>
-          {activeCol.bib_sync_enabled
+          {colMenu.col.bib_sync_enabled
             ? lang === 'en'
               ? 'Edit / unlink .bib file…'
               : 'Gestisci file .bib…'
@@ -909,29 +929,29 @@
     {#if (onReorderCollections && collections.length > 1) || onRenameCollection}
       <div class="col-ctx-sep" role="separator"></div>
     {/if}
-    {#if onReorderCollections && activeIdx > 0}
+    {#if onReorderCollections && colMenu.idx > 0}
       <button
         type="button"
         class="col-ctx-item"
         role="menuitem"
-        onclick={() => {
-          closeCollectionMenu();
-          void moveCollection(activeIdx, -1);
-        }}
+        onclick={() =>
+          runCollectionMenuAction((_col, idx) => {
+            void moveCollection(idx, -1);
+          })}
       >
         <Icon name="arrow-up" size={14} />
         <span>{lang === 'en' ? 'Move up' : 'Sposta su'}</span>
       </button>
     {/if}
-    {#if onReorderCollections && activeIdx < collections.length - 1}
+    {#if onReorderCollections && colMenu.idx < collections.length - 1}
       <button
         type="button"
         class="col-ctx-item"
         role="menuitem"
-        onclick={() => {
-          closeCollectionMenu();
-          void moveCollection(activeIdx, 1);
-        }}
+        onclick={() =>
+          runCollectionMenuAction((_col, idx) => {
+            void moveCollection(idx, 1);
+          })}
       >
         <Icon name="arrow-down" size={14} />
         <span>{lang === 'en' ? 'Move down' : 'Sposta giù'}</span>
@@ -942,11 +962,11 @@
         type="button"
         class="col-ctx-item"
         role="menuitem"
-        onclick={() => {
-          closeCollectionMenu();
-          editingCollectionId = activeCol.id;
-          editingCollectionName = activeCol.name;
-        }}
+        onclick={() =>
+          runCollectionMenuAction((col) => {
+            editingCollectionId = col.id;
+            editingCollectionName = col.name;
+          })}
       >
         <Icon name="edit" size={14} />
         <span>{lang === 'en' ? 'Rename' : 'Rinomina'}</span>
@@ -958,10 +978,10 @@
         type="button"
         class="col-ctx-item danger"
         role="menuitem"
-        onclick={() => {
-          closeCollectionMenu();
-          void onDeleteCollection(activeCol.id);
-        }}
+        onclick={() =>
+          runCollectionMenuAction((col) => {
+            void onDeleteCollection(col.id);
+          })}
       >
         <Icon name="trash" size={14} />
         <span>{lang === 'en' ? 'Delete collection' : 'Elimina collezione'}</span>
@@ -1568,7 +1588,7 @@
   /* Floating context menu for collection options */
   .col-ctx-menu {
     position: fixed;
-    z-index: 110;
+    z-index: 1000;
     min-width: 196px;
     padding: 4px;
     border-radius: 8px;

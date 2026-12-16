@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tr, type Lang } from '../i18n';
   import type { CitationLinkItem, LlmProvider, ViewerTab } from '../types';
-  import type { FocusedViewerPane } from '../viewerTabsState.svelte';
+  import type { FocusedViewerPane, SavedReadingSession } from '../viewerTabsState.svelte';
   import UnifiedViewer from './UnifiedViewer.svelte';
   import Icon from './Icon.svelte';
 
@@ -13,6 +13,7 @@
     focusedPane?: FocusedViewerPane;
     zenMode?: boolean;
     llmProvider?: LlmProvider;
+    savedSessions?: SavedReadingSession[];
     onSelectTab: (tabId: string) => void;
     onCloseTab: (tabId: string) => void;
     onSetSplitTab?: (tabId: string | null) => void;
@@ -20,6 +21,12 @@
     onFocusPane?: (pane: FocusedViewerPane) => void;
     onToggleZen?: () => void;
     onSelectMatchIndex: (tabId: string, idx: number) => void;
+    onTabPageChange?: (tabId: string, pageOrd: number) => void;
+    onSaveSession?: (name: string) => void;
+    onLoadSession?: (sessionId: string) => void;
+    onOverwriteSession?: (sessionId: string) => void;
+    onRenameSession?: (sessionId: string, name: string) => void;
+    onDeleteSession?: (sessionId: string) => void;
     onOpenExternal: (fileId: number, pageOrd: number) => void;
     onOpenLibraryDoc?: (doc: CitationLinkItem, inSplit: boolean) => void;
     onConsentAccepted?: (provider: LlmProvider) => void;
@@ -35,6 +42,7 @@
     focusedPane = 'primary',
     zenMode = false,
     llmProvider = 'disabled',
+    savedSessions = [],
     onSelectTab,
     onCloseTab,
     onSetSplitTab,
@@ -42,6 +50,12 @@
     onFocusPane,
     onToggleZen,
     onSelectMatchIndex,
+    onTabPageChange,
+    onSaveSession,
+    onLoadSession,
+    onOverwriteSession,
+    onRenameSession,
+    onDeleteSession,
     onOpenExternal,
     onOpenLibraryDoc,
     onConsentAccepted,
@@ -55,6 +69,11 @@
       ? (tabs.find((t) => t.tabId === splitTabId) ?? null)
       : null
   );
+
+  let sessionsOpen = $state(false);
+  let newSessionName = $state('');
+  let renamingId = $state<string | null>(null);
+  let renamingName = $state('');
 
   function toggleSplitMode() {
     if (effectiveSplitTab) {
@@ -70,12 +89,71 @@
       onDuplicateTabToSplit(activeTabId);
     }
   }
+
+  function submitNewSession(e: Event) {
+    e.preventDefault();
+    const trimmed = newSessionName.trim();
+    if (!trimmed || !onSaveSession) return;
+    onSaveSession(trimmed);
+    newSessionName = '';
+  }
+
+  function submitRenameSession(e: Event, id: string) {
+    e.preventDefault();
+    const trimmed = renamingName.trim();
+    if (trimmed && onRenameSession) {
+      onRenameSession(id, trimmed);
+    }
+    renamingId = null;
+  }
+
+  function closeSessionsPopover() {
+    if (sessionsOpen) {
+      sessionsOpen = false;
+      renamingId = null;
+    }
+  }
 </script>
+
+<svelte:window
+  onclick={closeSessionsPopover}
+  onkeydown={(e) => {
+    if (e.key === 'Escape') closeSessionsPopover();
+  }}
+/>
 
 <div class="tabs-wrapper">
   {#if tabs.length === 0}
     <div class="empty-viewer">
-      {tr(lang, 'emptyViewerHint')}
+      <div class="empty-viewer-inner">
+        <p class="empty-hint-text">{tr(lang, 'emptyViewerHint')}</p>
+        {#if savedSessions.length > 0 && onLoadSession}
+          <div class="empty-sessions-box">
+            <span class="empty-sessions-label">
+              <Icon name="layers" size={13} />
+              <span>{lang === 'en' ? 'Saved reading sessions' : 'Sessioni di lavoro salvate'}</span>
+            </span>
+            <div class="empty-sessions-chips">
+              {#each savedSessions as sess (sess.id)}
+                <button
+                  type="button"
+                  class="session-chip"
+                  title={sess.tabs.map((t) => t.title).join(' · ')}
+                  onclick={() => onLoadSession(sess.id)}
+                >
+                  <span class="session-chip-name">{sess.name}</span>
+                  <span class="session-chip-meta">
+                    {sess.tabs.length}
+                    {#if sess.splitTabId}
+                      · <Icon name="columns" size={11} />
+                    {/if}
+                  </span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
     </div>
   {:else}
     <div class="tab-bar">
@@ -122,6 +200,148 @@
       </div>
 
       <div class="tab-bar-tools">
+        {#if onSaveSession || onLoadSession}
+          <div class="sessions-wrap">
+            <button
+              type="button"
+              class="tb-tool-btn sessions-btn"
+              class:active={sessionsOpen}
+              title={lang === 'en'
+                ? 'Reading sessions (save or restore open tabs & split view)'
+                : 'Sessioni di lavoro (salva o ripristina schede aperte e vista affiancata)'}
+              aria-label={lang === 'en' ? 'Reading sessions' : 'Sessioni di lavoro'}
+              aria-expanded={sessionsOpen}
+              onclick={(e) => {
+                e.stopPropagation();
+                sessionsOpen = !sessionsOpen;
+              }}
+            >
+              <Icon name="layers" size={14} />
+              {#if savedSessions.length > 0}
+                <span class="sess-count">{savedSessions.length}</span>
+              {/if}
+            </button>
+            {#if sessionsOpen}
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class="sessions-popover"
+                role="dialog"
+                tabindex="-1"
+                aria-label={lang === 'en' ? 'Reading sessions' : 'Sessioni di lavoro'}
+                onclick={(e) => e.stopPropagation()}
+              >
+                <div class="sp-head">
+                  <strong>{lang === 'en' ? 'Reading sessions' : 'Sessioni di lavoro'}</strong>
+                  <span class="sp-sub">
+                    {tabs.length}
+                    {lang === 'en' ? 'open' : 'aperte'}{#if effectiveSplitTab}
+                      · {lang === 'en' ? 'split' : 'affiancata'}
+                    {/if}
+                  </span>
+                </div>
+                {#if onSaveSession}
+                  <form class="sp-form" onsubmit={submitNewSession}>
+                    <input
+                      type="text"
+                      placeholder={lang === 'en' ? 'Save current tabs as…' : 'Salva sessione corrente come…'}
+                      bind:value={newSessionName}
+                    />
+                    <button type="submit" class="sp-save-btn" disabled={!newSessionName.trim()}>
+                      {tr(lang, 'save')}
+                    </button>
+                  </form>
+                {/if}
+                {#if savedSessions.length === 0}
+                  <p class="sp-empty">
+                    {lang === 'en'
+                      ? 'No saved sessions yet. Your active tabs are still auto-restored on restart.'
+                      : 'Nessuna sessione salvata. Le schede aperte vengono comunque ripristinate al riavvio.'}
+                  </p>
+                {:else}
+                  <ul class="sp-list">
+                    {#each savedSessions as sess (sess.id)}
+                      <li class="sp-item">
+                        {#if renamingId === sess.id}
+                          <form
+                            class="sp-rename-form"
+                            onsubmit={(e) => submitRenameSession(e, sess.id)}
+                          >
+                            <input
+                              type="text"
+                              bind:value={renamingName}
+                              onkeydown={(e) => e.key === 'Escape' && (renamingId = null)}
+                            />
+                            <button type="submit" class="sp-mini-btn accent">OK</button>
+                          </form>
+                        {:else}
+                          <button
+                            type="button"
+                            class="sp-load-btn"
+                            title={sess.tabs.map((t) => `${t.title} (p.${t.targetPage})`).join('\n')}
+                            onclick={() => {
+                              sessionsOpen = false;
+                              onLoadSession?.(sess.id);
+                            }}
+                          >
+                            <span class="sp-item-name">{sess.name}</span>
+                            <span class="sp-item-meta">
+                              {sess.tabs.length} {lang === 'en' ? 'tabs' : 'schede'}
+                              {#if sess.splitTabId}
+                                · {lang === 'en' ? 'split' : 'affiancata'}
+                              {/if}
+                            </span>
+                          </button>
+                          <div class="sp-item-actions">
+                            {#if onOverwriteSession}
+                              <button
+                                type="button"
+                                class="sp-icon-btn"
+                                title={lang === 'en'
+                                  ? 'Overwrite with current open tabs'
+                                  : 'Aggiorna con le schede aperte attuali'}
+                                aria-label={lang === 'en' ? 'Update session' : 'Aggiorna sessione'}
+                                onclick={() => onOverwriteSession(sess.id)}
+                              >
+                                <Icon name="refresh" size={12} />
+                              </button>
+                            {/if}
+                            {#if onRenameSession}
+                              <button
+                                type="button"
+                                class="sp-icon-btn"
+                                title={lang === 'en' ? 'Rename session' : 'Rinomina sessione'}
+                                aria-label={lang === 'en' ? 'Rename session' : 'Rinomina sessione'}
+                                onclick={() => {
+                                  renamingId = sess.id;
+                                  renamingName = sess.name;
+                                }}
+                              >
+                                <Icon name="edit" size={12} />
+                              </button>
+                            {/if}
+                            {#if onDeleteSession}
+                              <button
+                                type="button"
+                                class="sp-icon-btn danger"
+                                title={lang === 'en' ? 'Delete session' : 'Elimina sessione'}
+                                aria-label={lang === 'en' ? 'Delete session' : 'Elimina sessione'}
+                                onclick={() => onDeleteSession(sess.id)}
+                              >
+                                <Icon name="trash" size={12} />
+                              </button>
+                            {/if}
+                          </div>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         {#if activeTab && onDuplicateTabToSplit && tabs.length >= 2}
           <button
             type="button"
@@ -195,6 +415,7 @@
               isKeyboardActive={!effectiveSplitTab || focusedPane === 'primary'}
               {llmProvider}
               onSelectMatchIndex={(idx) => onSelectMatchIndex(activeTab.tabId, idx)}
+              onPageChange={(pg) => onTabPageChange?.(activeTab.tabId, pg)}
               {onOpenExternal}
               {onOpenLibraryDoc}
               {onConsentAccepted}
@@ -238,6 +459,7 @@
                   isKeyboardActive={focusedPane === 'split'}
                   {llmProvider}
                   onSelectMatchIndex={(idx) => onSelectMatchIndex(effectiveSplitTab.tabId, idx)}
+                  onPageChange={(pg) => onTabPageChange?.(effectiveSplitTab.tabId, pg)}
                   {onOpenExternal}
                   {onOpenLibraryDoc}
                   {onConsentAccepted}
@@ -269,6 +491,69 @@
     padding: 24px;
     text-align: center;
   }
+  .empty-viewer-inner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    max-width: 440px;
+  }
+  .empty-hint-text {
+    margin: 0;
+    line-height: 1.45;
+  }
+  .empty-sessions-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    width: 100%;
+  }
+  .empty-sessions-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+  .empty-sessions-chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+  .session-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .session-chip:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .session-chip-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
   .tab-bar {
     display: flex;
     align-items: center;
@@ -291,6 +576,149 @@
     gap: 3px;
     padding-bottom: 3px;
     flex-shrink: 0;
+  }
+  .sessions-wrap {
+    position: relative;
+  }
+  .sessions-btn {
+    width: auto !important;
+    padding: 0 5px !important;
+    gap: 3px;
+  }
+  .sess-count {
+    font-size: 10px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .sessions-popover {
+    position: absolute;
+    top: calc(100% + 5px);
+    right: 0;
+    z-index: 200;
+    width: 280px;
+    padding: 10px;
+    border-radius: 9px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-md);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+  }
+  .sp-sub {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+  .sp-form,
+  .sp-rename-form {
+    display: flex;
+    gap: 5px;
+  }
+  .sp-form input,
+  .sp-rename-form input {
+    flex: 1;
+    min-width: 0;
+    font-size: 11.5px;
+    padding: 4px 7px;
+  }
+  .sp-save-btn,
+  .sp-mini-btn {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .sp-save-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .sp-empty {
+    margin: 0;
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+  .sp-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .sp-item {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: 6px;
+    padding: 3px 4px;
+  }
+  .sp-item:hover {
+    background: var(--bg-muted);
+  }
+  .sp-load-btn {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    text-align: left;
+    padding: 2px 4px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .sp-item-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sp-item-meta {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+  .sp-item-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .sp-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .sp-icon-btn:hover {
+    background: var(--bg-panel);
+    color: var(--text);
+  }
+  .sp-icon-btn.danger:hover {
+    background: var(--danger-soft);
+    color: var(--danger);
   }
   .tb-tool-btn {
     display: inline-flex;

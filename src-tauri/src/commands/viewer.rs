@@ -67,7 +67,7 @@ pub async fn get_viewer_doc(
 fn viewer_file_err_to_string(file_id: i64, err: ViewerFileError) -> String {
     match err {
         ViewerFileError::NotFound => format!("file {file_id} not found"),
-        ViewerFileError::Unreachable => "Cartella sorgente non raggiungibile.".to_string(),
+        ViewerFileError::Unreachable => "Source folder unreachable.".to_string(),
         ViewerFileError::Forbidden(m) | ViewerFileError::Io(m) => m,
     }
 }
@@ -182,7 +182,7 @@ pub async fn open_file_external(
                 .ok_or_else(|| format!("file {file_id} not found"))?
         };
         if !loc.is_available || !loc.abs_path.exists() {
-            return Err("Cartella sorgente non raggiungibile".into());
+            return Err("Source folder unreachable.".into());
         }
         let cfg = st.config.read().expect("config poisoned");
         let configured_tpl = match loc.format.as_str() {
@@ -210,7 +210,7 @@ pub async fn reveal_file_in_folder(
                 .ok_or_else(|| format!("file {file_id} not found"))?
         };
         if !loc.is_available || !loc.abs_path.exists() {
-            return Err("Cartella sorgente non raggiungibile".into());
+            return Err("Source folder unreachable.".into());
         }
         let mode = st.config.read().expect("config poisoned").linux_reveal_mode;
         reveal_in_folder(&loc.abs_path, mode).map_err(|e| e.to_string())

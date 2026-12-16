@@ -1826,14 +1826,14 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
                   <div class="sub-hdr">
                     SQLite: <strong>{formatDiskBytes(storageHealth.db_bytes + storageHealth.wal_bytes)}</strong>
                     · BM25: <strong>{formatDiskBytes(storageHealth.tantivy_bytes)}</strong>
-                    · Vettori: <strong>{formatDiskBytes(storageHealth.vector_bytes)}</strong>
+                    · {lang === 'en' ? 'Vectors' : 'Vettori'}: <strong>{formatDiskBytes(storageHealth.vector_bytes)}</strong>
                     · Cache: <strong>{formatDiskBytes(storageHealth.djvu_cache_bytes)}</strong>
                     · ML: <strong>{formatDiskBytes(storageHealth.models_bytes)}</strong>
                   </div>
                   <div class="sub-hdr">
                     {lang === 'en' ? 'Total AppData' : 'Totale AppData'}:
                     <strong>{formatDiskBytes(storageHealth.total_bytes)}</strong>
-                    · {storageHealth.documents_count} doc · {storageHealth.passages_count} pass. · {storageHealth.annotations_count} note
+                    · {storageHealth.documents_count} doc · {storageHealth.passages_count} pass. · {storageHealth.annotations_count} {lang === 'en' ? 'notes' : 'note'}
                   </div>
                 {/if}
                 <div class="row-actions">
@@ -1861,13 +1861,20 @@ tesseract &#123;image&#125; stdout -l ita+eng --psm 6</pre>
             <div class="shortcuts-list">
               <div class="sc-row"><kbd>Cmd/Ctrl + K</kbd> <span>{lang === 'en' ? 'Open global Command Palette' : 'Apri Command Palette globale'}</span></div>
               <div class="sc-row"><kbd>/</kbd> <span>{lang === 'en' ? 'Focus search bar' : 'Focus sulla barra di ricerca'}</span></div>
+              <div class="sc-row"><kbd>Cmd/Ctrl + B</kbd> <span>{lang === 'en' ? 'Toggle left sidebar' : 'Mostra/nascondi barra laterale sinistra'}</span></div>
+              <div class="sc-row"><kbd>Shift + Cmd/Ctrl + B</kbd> <span>{lang === 'en' ? 'Collapse / expand catalog list' : 'Comprimi/espandi colonna catalogo'}</span></div>
               <div class="sc-row"><kbd>Cmd/Ctrl + \</kbd> <span>{lang === 'en' ? 'Toggle Zen reading mode' : 'Attiva/disattiva modalità lettura Zen'}</span></div>
               <div class="sc-row"><kbd>Cmd/Ctrl + W</kbd> <span>{lang === 'en' ? 'Close active PDF / DjVu viewer tab' : 'Chiudi scheda aperta del visualizzatore PDF / DjVu'}</span></div>
               <div class="sc-row"><kbd>Cmd/Ctrl + F</kbd> <span>{lang === 'en' ? 'Find inside open PDF / DjVu' : 'Trova nel documento aperto (PDF / DjVu)'}</span></div>
               <div class="sc-row"><kbd>Alt + ← / →</kbd> <span>{lang === 'en' ? 'Back / Forward jump history in viewer' : 'Indietro / Avanti nella cronologia di salto del viewer'}</span></div>
-              <div class="sc-row"><kbd>Cmd/Ctrl + S</kbd> <span>{lang === 'en' ? 'Save metadata changes in Inspector' : 'Salva modifiche metadati nell’Ispettore'}</span></div>
+              <div class="sc-row"><kbd>Shift + Cmd/Ctrl + D</kbd> <span>{lang === 'en' ? 'Toggle handwritten ink / text box mode' : 'Attiva/disattiva modalità inchiostro / testo libero'}</span></div>
+              <div class="sc-row"><kbd>Shift + Cmd/Ctrl + S</kbd> <span>{lang === 'en' ? 'Toggle area snip mode (LaTeX OCR)' : 'Attiva/disattiva ritaglio area (OCR LaTeX)'}</span></div>
+              <div class="sc-row"><kbd>Cmd/Ctrl + Z / Shift + Cmd/Ctrl + Z</kbd> <span>{lang === 'en' ? 'Undo / Redo handwritten ink strokes' : 'Annulla / Ripeti tratti inchiostro'}</span></div>
+              <div class="sc-row"><kbd>↑ / ↓  or  J / K</kbd> <span>{lang === 'en' ? 'Navigate catalog list (updates Inspector live)' : 'Scorri documenti nel catalogo (aggiorna live l’Ispettore)'}</span></div>
+              <div class="sc-row"><kbd>Enter</kbd> <span>{lang === 'en' ? 'Open selected catalog document in viewer' : 'Apri documento selezionato nel visualizzatore'}</span></div>
+              <div class="sc-row"><kbd>S  /  V  /  R</kbd> <span>{lang === 'en' ? 'Catalog triage: Star / Verify / Cycle reading status' : 'Triage catalogo: Preferito / Verifica / Stato di lettura'}</span></div>
               <div class="sc-row"><kbd>Shift / Cmd + Click</kbd> <span>{lang === 'en' ? 'Multi-select documents for batch actions' : 'Selezione multipla documenti per azioni batch'}</span></div>
-              <div class="sc-row"><kbd>Cmd/Ctrl + B</kbd> <span>{lang === 'en' ? 'Toggle left sidebar' : 'Mostra/nascondi barra laterale sinistra'}</span></div>
+              <div class="sc-row"><kbd>Cmd/Ctrl + S</kbd> <span>{lang === 'en' ? 'Save metadata changes in Inspector' : 'Salva modifiche metadati nell’Ispettore'}</span></div>
               <div class="sc-row"><kbd>Cmd/Ctrl + R</kbd> <span>{lang === 'en' ? 'Incremental rescan' : 'Riscansione incrementale cartelle'}</span></div>
               <div class="sc-row"><kbd>Cmd/Ctrl + ,</kbd> <span>{lang === 'en' ? 'Open settings' : 'Apri Impostazioni'}</span></div>
               <div class="sc-row"><kbd>Esc</kbd> <span>{lang === 'en' ? 'Close modal / Zen mode / Find bar' : 'Chiudi modale / modalità Zen / barra Trova'}</span></div>

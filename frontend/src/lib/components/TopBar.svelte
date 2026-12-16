@@ -5,14 +5,10 @@
   import Icon from './Icon.svelte';
   import PaperoLogo from './PaperoLogo.svelte';
   import type {
-    DownloadProgressEvent,
-    ExternalReaderPreset,
     MetadataSearchFilter,
-    MlEnvironmentStatus,
     SortDirection,
     SortField,
     SourceRoot,
-    UiSettingsPayload,
     VerifiedFilter,
     WorkCategory,
   } from '../types';
@@ -30,10 +26,6 @@
     unresolvedMetaCount?: number;
     fetchingBulkMeta?: boolean;
     roots: SourceRoot[];
-    settings: UiSettingsPayload | null;
-    mlStatus: MlEnvironmentStatus | null;
-    mlDownloadProgress: DownloadProgressEvent | null;
-    presets: ExternalReaderPreset[];
     inspectorOpen: boolean;
     notesScopeActive?: boolean;
     hasNotes?: boolean;
@@ -65,11 +57,7 @@
     onExportBibtex: () => void;
     onExportCsv: () => void;
     onImportMetadata: () => void;
-    onSaveSettings: (next: UiSettingsPayload) => Promise<void>;
-    onRefreshMlStatus: () => void;
-    onDownloadMlProfile: (profile: 'light' | 'quality') => Promise<void>;
-    onUnloadMlModels: () => Promise<void>;
-    onOpenSettings?: () => void;
+    onOpenSettings: () => void;
   }
 
   let {
@@ -85,10 +73,6 @@
     unresolvedMetaCount = 0,
     fetchingBulkMeta = false,
     roots,
-    settings,
-    mlStatus,
-    mlDownloadProgress,
-    presets,
     inspectorOpen,
     notesScopeActive = false,
     hasNotes = false,
@@ -120,17 +104,9 @@
     onExportBibtex,
     onExportCsv,
     onImportMetadata,
-    onSaveSettings,
-    onRefreshMlStatus,
-    onDownloadMlProfile,
-    onUnloadMlModels,
     onOpenSettings,
   }: Props = $props();
 
-  let showSettingsPopover = $state(false);
-  let emailDraft = $state('');
-  let downloadingProfile = $state<string | null>(null);
-  let mlActionError = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let metaDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -187,35 +163,6 @@
     searchInputEl?.select();
   }
 
-  $effect(() => {
-    if (settings) {
-      emailDraft = settings.polite_email ?? '';
-    }
-  });
-
-  $effect(() => {
-    if (showSettingsPopover) {
-      onRefreshMlStatus();
-    }
-  });
-
-  async function handleDownloadProfileClick(profile: 'light' | 'quality') {
-    downloadingProfile = profile;
-    mlActionError = '';
-    try {
-      await onDownloadMlProfile(profile);
-    } catch (e) {
-      mlActionError =
-        lang === 'en' ? `Model download error: ${e}` : `Errore download modello: ${e}`;
-    } finally {
-      downloadingProfile = null;
-    }
-  }
-
-  function formatMb(bytes: number): string {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
   function submitSearch(e: Event) {
     e.preventDefault();
     if (metaDebounceTimer) {
@@ -223,11 +170,6 @@
       metaDebounceTimer = null;
     }
     onSearch(query);
-  }
-
-  function patchSettings(patch: Partial<UiSettingsPayload>) {
-    if (!settings) return;
-    onSaveSettings({ ...settings, ...patch });
   }
 </script>
 
@@ -653,7 +595,7 @@
             ? 'Settings (⌘,)'
             : 'Impostazioni (⌘,)'}
         aria-label={tr(lang, 'settings')}
-        onclick={() => (onOpenSettings ? onOpenSettings() : (showSettingsPopover = !showSettingsPopover))}
+        onclick={onOpenSettings}
       >
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="3" />
@@ -785,401 +727,6 @@
           <Icon name="arrow-down" size={13} />
         {/if}
       </button>
-    </div>
-  </div>
-{/if}
-
-{#if showSettingsPopover && settings}
-  <div class="settings-popover">
-    <div class="settings-section">
-      <strong>Visualizzatore e lettori esterni</strong>
-      <label class="row">
-        <input
-          type="checkbox"
-          checked={settings.viewer_open_in_separate_window}
-          onchange={(e) =>
-            patchSettings({ viewer_open_in_separate_window: (e.currentTarget as HTMLInputElement).checked })}
-        />
-        Apri il visualizzatore interno in una finestra separata (invece che in schede)
-      </label>
-
-      <div class="preset-grid">
-        <label>
-          Lettore esterno PDF:
-          <select
-            value={settings.external_pdf_command ?? ''}
-            onchange={(e) =>
-              patchSettings({ external_pdf_command: (e.currentTarget as HTMLSelectElement).value.trim() || null })}
-          >
-            <option value="">Applicazione predefinita di sistema</option>
-            {#each presets.filter((p) => p.formats.includes('pdf')) as p}
-              <option value={p.template}>
-                {p.label}{p.requires_accessibility ? ' (Accessibilità)' : ''}
-              </option>
-            {/each}
-          </select>
-        </label>
-
-        <label>
-          Lettore esterno DjVu:
-          <select
-            value={settings.external_djvu_command ?? ''}
-            onchange={(e) =>
-              patchSettings({ external_djvu_command: (e.currentTarget as HTMLSelectElement).value.trim() || null })}
-          >
-            <option value="">Applicazione predefinita di sistema</option>
-            {#each presets.filter((p) => p.formats.includes('djvu')) as p}
-              <option value={p.template}>{p.label}</option>
-            {/each}
-          </select>
-        </label>
-      </div>
-    </div>
-
-    <div class="settings-section">
-      <strong>Metadati bibliografici online &amp; ToS</strong>
-      <label class="row">
-        <input
-          type="checkbox"
-          checked={!settings.network_lookups_enabled}
-          onchange={(e) =>
-            patchSettings({ network_lookups_enabled: !(e.currentTarget as HTMLInputElement).checked })}
-        />
-        Modalità 100% offline (disattiva tutte le richieste di rete)
-      </label>
-
-      <div class="source-toggles">
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.mrlookup_enabled_single}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ mrlookup_enabled_single: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          MRLookup singolo record (on-demand utente)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.mrlookup_enabled_bulk}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ mrlookup_enabled_bulk: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          MRLookup bulk in background (disattivo di default per policy AMS Content-Signal / ToS; max 1 req/5s)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.zbmath_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ zbmath_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          zbMATH Open (CC-BY-SA 4.0)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.dblp_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ dblp_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          DBLP Computer Science Bibliography (CC0 1.0)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.crossref_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ crossref_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          Crossref API
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.openalex_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ openalex_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          OpenAlex (CC0 1.0)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.datacite_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ datacite_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          DataCite (CC0 1.0 — arXiv / Zenodo / ETH / HAL)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.inspirehep_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ inspirehep_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          INSPIRE-HEP (CC0 1.0 — Fisica Matematica &amp; HEP)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.arxiv_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ arxiv_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          arXiv API
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.semanticscholar_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ semanticscholar_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          Semantic Scholar Graph API (CS / ML)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.europepmc_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ europepmc_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          Europe PMC (Biomatematica &amp; Scienze della Vita)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.harvard_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ harvard_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          Harvard LibraryCloud (MARC21 — editore, città, collana, pagine, ISBN)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.loc_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ loc_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          Library of Congress SRU (libri e monografie accademiche)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.googlebooks_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ googlebooks_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          Google Books (libri scientifici e commerciali)
-        </label>
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.openlibrary_enabled}
-            disabled={!settings.network_lookups_enabled}
-            onchange={(e) =>
-              patchSettings({ openlibrary_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          Open Library (fallback finale libri, max 1 req/s con cache permanente)
-        </label>
-      </div>
-
-      <div class="row email-row">
-        <label class="row">
-          Email opzionale (Polite Pool Crossref/OpenAlex/OpenLibrary, salvata nel Portachiavi OS):
-          <input
-            type="email"
-            placeholder="nome@esempio.org (opzionale)"
-            bind:value={emailDraft}
-          />
-        </label>
-        <button
-          type="button"
-          class="primary"
-          onclick={() => patchSettings({ polite_email: emailDraft.trim() || null })}
-        >
-          Salva email
-        </button>
-      </div>
-    </div>
-
-    <div class="settings-section">
-      <strong>Ricerca Ibrida ONNX, Reranker &amp; Profili Modello (Hugging Face)</strong>
-      {#if mlStatus}
-        <div class="ml-status-line">
-          <span>
-            Runtime ONNX: <strong>{mlStatus.onnxruntime_found ? 'Attivo' : 'Non trovato (solo BM25)'}</strong>
-          </span>
-          <span>RAM processo: <strong>{mlStatus.rss_mb.toFixed(1)} MB</strong></span>
-          <span>
-            In RAM: Embedder={mlStatus.embedder_loaded ? 'sì' : 'no'} · Reranker={mlStatus.reranker_loaded ? 'sì' : 'no'}
-          </span>
-          {#if mlStatus.embedder_loaded || mlStatus.reranker_loaded}
-            <button type="button" onclick={() => onUnloadMlModels()}>
-              Scarica modelli da RAM ora
-            </button>
-          {/if}
-        </div>
-
-        <div class="ml-profiles-grid">
-          {#each mlStatus.profiles as prof (prof.profile)}
-            <div class="ml-profile-card" class:selected={settings.ml_profile === prof.profile}>
-              <div class="row">
-                <input
-                  type="radio"
-                  name="ml-profile"
-                  checked={settings.ml_profile === prof.profile}
-                  onchange={() => patchSettings({ ml_profile: prof.profile })}
-                />
-                <strong>{prof.label}</strong>
-              </div>
-              <div class="ml-meta">
-                <span>Embedder: <code>{prof.embedder_repo}</code></span>
-                <span>Reranker: <code>{prof.reranker_repo}</code></span>
-              </div>
-              <div class="row">
-                {#if prof.ready}
-                  <span class="ready-pill">Pronto offline ({formatMb(prof.total_bytes)})</span>
-                {:else}
-                  <button
-                    type="button"
-                    class="primary"
-                    disabled={downloadingProfile !== null}
-                    onclick={() => handleDownloadProfileClick(prof.profile as 'light' | 'quality')}
-                  >
-                    {downloadingProfile === prof.profile
-                      ? 'Download in corso…'
-                      : `Scarica ${prof.profile} (${formatMb(prof.total_bytes)})`}
-                  </button>
-                {/if}
-              </div>
-            </div>
-          {/each}
-        </div>
-      {/if}
-
-      {#if mlDownloadProgress && !mlDownloadProgress.finished}
-        <div class="ml-progress">
-          <div class="row">
-            <span>{mlDownloadProgress.artifact_name}</span>
-            <span>
-              {formatMb(mlDownloadProgress.profile_bytes_done)} / {formatMb(mlDownloadProgress.profile_bytes_total)}
-              ({(mlDownloadProgress.bytes_per_sec / (1024 * 1024)).toFixed(1)} MB/s)
-            </span>
-          </div>
-          <progress
-            value={mlDownloadProgress.profile_bytes_done}
-            max={Math.max(1, mlDownloadProgress.profile_bytes_total)}
-          ></progress>
-        </div>
-      {/if}
-
-      {#if mlActionError}
-        <div class="ml-error">{mlActionError}</div>
-      {/if}
-
-      <div class="preset-grid">
-        <label class="row">
-          <input
-            type="checkbox"
-            checked={settings.reranker_enabled}
-            onchange={(e) =>
-              patchSettings({ reranker_enabled: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          Abilita Cross-Encoder Reranker (disattiva se su CPU molto lenta)
-        </label>
-
-        <label>
-          Top-N candidati per ramo:
-          <input
-            type="number"
-            min="10"
-            max="200"
-            style="width: 64px"
-            value={settings.hybrid_top_n}
-            onchange={(e) =>
-              patchSettings({ hybrid_top_n: Math.max(10, Number((e.currentTarget as HTMLInputElement).value) || 50) })}
-          />
-        </label>
-
-        <label>
-          Rerank top-M (Light / Quality):
-          <input
-            type="number"
-            min="5"
-            max="100"
-            style="width: 56px"
-            value={settings.rerank_top_m_light}
-            onchange={(e) =>
-              patchSettings({ rerank_top_m_light: Math.max(5, Number((e.currentTarget as HTMLInputElement).value) || 25) })}
-          />
-          /
-          <input
-            type="number"
-            min="4"
-            max="60"
-            style="width: 56px"
-            value={settings.rerank_top_m_quality}
-            onchange={(e) =>
-              patchSettings({ rerank_top_m_quality: Math.max(4, Number((e.currentTarget as HTMLInputElement).value) || 12) })}
-          />
-        </label>
-
-        <label>
-          Max documenti (K, 0=tutti):
-          <input
-            type="number"
-            min="0"
-            max="200"
-            style="width: 60px"
-            value={settings.search_top_k_docs}
-            onchange={(e) =>
-              patchSettings({ search_top_k_docs: Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0) })}
-          />
-        </label>
-
-        <label>
-          Aggregazione punteggio documento:
-          <select
-            value={settings.doc_score_aggregation}
-            onchange={(e) =>
-              patchSettings({ doc_score_aggregation: (e.currentTarget as HTMLSelectElement).value })}
-          >
-            <option value="max">Max (passaggio migliore)</option>
-            <option value="top2_mean">Media dei top 2 passaggi</option>
-          </select>
-        </label>
-
-        <label>
-          Unload inattività RAM (s):
-          <input
-            type="number"
-            min="30"
-            max="3600"
-            style="width: 64px"
-            value={settings.model_idle_unload_secs}
-            onchange={(e) =>
-              patchSettings({ model_idle_unload_secs: Math.max(30, Number((e.currentTarget as HTMLInputElement).value) || 180) })}
-          />
-        </label>
-      </div>
     </div>
   </div>
 {/if}
@@ -1505,95 +1052,6 @@
     border-color: var(--accent);
     background: var(--accent-soft);
     color: var(--accent);
-  }
-  .settings-popover {
-    padding: 10px 12px;
-    background: var(--bg-panel);
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    font-size: 12px;
-  }
-  .settings-section {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .source-toggles {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-    gap: 4px 12px;
-  }
-  .row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .email-row {
-    flex-wrap: wrap;
-  }
-  .preset-grid {
-    display: flex;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-  .preset-grid label {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .ml-status-line {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    align-items: center;
-    padding: 4px 0;
-  }
-  .ml-profiles-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-    gap: 8px;
-  }
-  .ml-profile-card {
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    background: var(--bg);
-  }
-  .ml-profile-card.selected {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-  }
-  .ml-meta {
-    display: flex;
-    flex-direction: column;
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-  .ready-pill {
-    font-size: 11px;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
-  }
-  .ml-progress {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .ml-progress progress {
-    width: 100%;
-    height: 8px;
-  }
-  .ml-error {
-    color: var(--danger);
-    font-size: 12px;
   }
   .update-dot {
     position: absolute;

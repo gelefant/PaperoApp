@@ -1149,7 +1149,8 @@ pub fn hydrate_bm25_results_filtered(
 
 /// Lists all detected mathematical statements (theorems, lemmas, propositions, definitions,
 /// corollaries, remarks, examples, conjectures) for a single file in reading order.
-/// Reuses already-extracted `passages` (falling back to live detection for older rows).
+/// Reuses already-extracted `passages` and extracts every statement within each chunk
+/// (including prefix-numbered book headers and parenthetical titles).
 pub fn list_file_statements(conn: &Connection, file_id: i64) -> Result<Vec<FileStatementItem>> {
     let mut stmt = conn.prepare(
         "SELECT id, page_ord, printed_label, statement_kind, statement_label, text_content, bboxes_blob
@@ -1170,30 +1171,61 @@ pub fn list_file_statements(conn: &Connection, file_id: i64) -> Result<Vec<FileS
     })?;
 
     let mut out: Vec<FileStatementItem> = Vec::new();
-    let mut last_key: Option<(u32, String)> = None;
+    let mut seen_keys: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
 
     for row in rows {
         let (passage_id, page_ord, printed_label, stored_kind, stored_label, text_content, blob) =
             row?;
+
+        let detected = crate::extract::statements::detect_all_math_statements(&text_content);
+        let bboxes = unpack_bboxes(&blob);
+
+        if !detected.is_empty() {
+            for det in detected {
+                let key = (page_ord, det.label.to_ascii_lowercase());
+                if !seen_keys.insert(key) {
+                    continue;
+                }
+                let start = if det.byte_offset < text_content.len()
+                    && text_content.is_char_boundary(det.byte_offset)
+                {
+                    det.byte_offset
+                } else {
+                    0
+                };
+                let slice = &text_content[start..];
+                let collapsed = slice.split_whitespace().collect::<Vec<_>>().join(" ");
+                let snippet = if collapsed.chars().count() <= 240 {
+                    collapsed
+                } else {
+                    let cut: String = collapsed.chars().take(240).collect();
+                    format!("{cut}…")
+                };
+
+                out.push(FileStatementItem {
+                    passage_id,
+                    page_ord,
+                    printed_label: printed_label.clone(),
+                    statement_kind: det.kind.to_string(),
+                    statement_label: det.label,
+                    snippet,
+                    bboxes: bboxes.clone(),
+                });
+            }
+            continue;
+        }
+
+        // Fallback if a row carries stored statement metadata not matched by live detection
         let (kind, label) = match (stored_kind, stored_label) {
             (Some(k), Some(l)) if !k.trim().is_empty() && !l.trim().is_empty() => (k, l),
-            (Some(k), None) if !k.trim().is_empty() => {
-                let fallback_label = crate::extract::statements::detect_math_statement(&text_content)
-                    .map(|d| d.label)
-                    .unwrap_or_else(|| k.clone());
-                (k, fallback_label)
-            }
-            _ => match crate::extract::statements::detect_math_statement(&text_content) {
-                Some(det) => (det.kind.to_string(), det.label),
-                None => continue,
-            },
+            (Some(k), None) if !k.trim().is_empty() => (k.clone(), k),
+            _ => continue,
         };
 
         let key = (page_ord, label.to_ascii_lowercase());
-        if last_key.as_ref() == Some(&key) {
+        if !seen_keys.insert(key) {
             continue;
         }
-        last_key = Some(key);
 
         let collapsed = text_content.split_whitespace().collect::<Vec<_>>().join(" ");
         let snippet = if collapsed.chars().count() <= 240 {
@@ -1210,7 +1242,7 @@ pub fn list_file_statements(conn: &Connection, file_id: i64) -> Result<Vec<FileS
             statement_kind: kind,
             statement_label: label,
             snippet,
-            bboxes: unpack_bboxes(&blob),
+            bboxes,
         });
     }
 
@@ -1223,6 +1255,90 @@ mod tests {
     use crate::db::repos::roots::{insert_source_root, NewSourceRoot};
     use crate::db::Database;
     use crate::extract::types::pack_bboxes;
+
+    #[test]
+    fn list_file_statements_extracts_all_chunk_statements_prefix_numbers_and_titles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("papero.db"), 2).unwrap();
+        let w = db.writer();
+        insert_source_root(
+            &w,
+            &NewSourceRoot {
+                id: "r-stmt".into(),
+                label: "Books".into(),
+                root_path: tmp.path().to_string_lossy().into_owned(),
+                is_network_or_cloud: false,
+            },
+        )
+        .unwrap();
+        let doc_id = create_heuristic_document(&w, "Functional Analysis").unwrap();
+        let file_id = insert_file_record(
+            &w,
+            &NewFileRecord {
+                document_id: doc_id,
+                root_id: "r-stmt",
+                rel_path: "fa.pdf",
+                format: "pdf",
+                size_bytes: 100,
+                mtime_ns: 1,
+                blake3_hash: "h-stmt",
+                index_state: "ready",
+            },
+        )
+        .unwrap();
+
+        replace_file_pages_and_passages(
+            &w,
+            file_id,
+            12,
+            true,
+            None,
+            &[],
+            &[
+                PassageInsert {
+                    document_id: doc_id,
+                    file_id,
+                    page_ord: 12,
+                    printed_label: Some("12".into()),
+                    chunk_index: 0,
+                    is_alt_formula: false,
+                    token_count: 60,
+                    text_content: "Definition 1.1 (Banach Space). A complete normed space.\nRemark 1.2. Every finite-dimensional normed space is complete.\n3.2 Theorem (Riesz Representation). Every bounded linear functional on H is an inner product.".into(),
+                    bboxes_blob: pack_bboxes(&[]),
+                },
+                PassageInsert {
+                    document_id: doc_id,
+                    file_id,
+                    page_ord: 12,
+                    printed_label: Some("12".into()),
+                    chunk_index: 1,
+                    is_alt_formula: false,
+                    token_count: 45,
+                    // Overlapping chunk repeating 3.2 Theorem + adding 2.1.4 Lemma
+                    text_content: "3.2 Theorem (Riesz Representation). Every bounded linear functional on H is an inner product.\n2.1.4 Lemma. Orthogonal complements are closed.".into(),
+                    bboxes_blob: pack_bboxes(&[]),
+                },
+            ],
+        )
+        .unwrap();
+        drop(w);
+
+        let r = db.reader();
+        let items = list_file_statements(&r, file_id).unwrap();
+        let labels: Vec<&str> = items.iter().map(|i| i.statement_label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Definition 1.1 (Banach Space)",
+                "Remark 1.2",
+                "Theorem 3.2 (Riesz Representation)",
+                "Lemma 2.1.4",
+            ]
+        );
+        assert!(items[1].snippet.starts_with("Remark 1.2"));
+        assert!(items[2].snippet.starts_with("3.2 Theorem"));
+        assert!(items[3].snippet.starts_with("2.1.4 Lemma"));
+    }
 
     #[test]
     fn load_file_page_ocr_spans_reconstructs_and_deduplicates_overlapping_chunks() {

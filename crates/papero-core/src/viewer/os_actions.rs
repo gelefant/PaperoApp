@@ -27,17 +27,17 @@ pub fn external_reader_presets() -> Vec<ExternalReaderPreset> {
             formats: vec!["djvu".into()],
             template: "djview -pageno={page} {file}".into(),
             requires_accessibility: false,
-            note: Some("-pageno=N usa sempre il numero di pagina ordinale.".into()),
+            note: Some("-pageno=N always uses the ordinal page number.".into()),
         },
         ExternalReaderPreset {
             id: MACOS_PREVIEW_PRESET_ID.into(),
-            label: "Anteprima (macOS AppleScript ⌥⌘G)".into(),
+            label: "Preview (macOS AppleScript ⌥⌘G)".into(),
             os: "macos".into(),
             formats: vec!["pdf".into()],
             template: MACOS_PREVIEW_PRESET_ID.into(),
             requires_accessibility: true,
             note: Some(
-                "Richiede il permesso di Accessibilità in Impostazioni di Sistema per inviare ⌥⌘G."
+                "Requires Accessibility permission in System Settings to send ⌥⌘G."
                     .into(),
             ),
         },

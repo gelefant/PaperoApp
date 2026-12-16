@@ -6,6 +6,7 @@
   import type {
     CollectionView,
     DocumentListItem,
+    ReadingStatus,
     SortDirection,
     SortField,
     VerifiedFilter,
@@ -30,6 +31,7 @@
     onToggleSortDir?: () => void;
     onToggleVerified?: (docId: number, verified: boolean) => void | Promise<void>;
     onToggleStarred?: (docId: number, starred: boolean) => void | Promise<void>;
+    onSetReadingStatus?: (docId: number, status: ReadingStatus) => void | Promise<void>;
     onSelectDoc: (doc: DocumentListItem) => void;
     onChangeSelectedDocIds?: (ids: number[]) => void;
     onOpenDoc: (doc: DocumentListItem) => void;
@@ -63,6 +65,7 @@
     onToggleSortDir,
     onToggleVerified,
     onToggleStarred,
+    onSetReadingStatus,
     onSelectDoc,
     onChangeSelectedDocIds,
     onOpenDoc,
@@ -85,6 +88,8 @@
   let batchBusy = $state(false);
 
   function handleRowClick(e: MouseEvent, doc: DocumentListItem) {
+    // Keep keyboard focus on the list container so ↑/↓/j/k/Enter/S/V/R work smoothly even across virtualized rows
+    rowsEl?.focus({ preventScroll: true });
     const mod = e.metaKey || e.ctrlKey;
     if (e.shiftKey && onChangeSelectedDocIds) {
       e.preventDefault();
@@ -121,6 +126,130 @@
       onChangeSelectedDocIds?.([]);
     }
     onSelectDoc(doc);
+  }
+
+  function nextReadingStatus(cur?: string | null): ReadingStatus {
+    if (cur === 'reading') return 'read';
+    if (cur === 'read') return 'unread';
+    return 'reading';
+  }
+
+  function handleListKeydown(e: KeyboardEvent) {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+    const len = documents.length;
+    if (len === 0) return;
+
+    const key = e.key;
+    const low = key.toLowerCase();
+    const curIdx =
+      selectedDocId !== null ? documents.findIndex((d) => d.document_id === selectedDocId) : -1;
+
+    if (key === 'ArrowDown' || (low === 'j' && !e.shiftKey)) {
+      e.preventDefault();
+      const nextIdx = curIdx < 0 ? 0 : Math.min(len - 1, curIdx + 1);
+      const nextDoc = documents[nextIdx];
+      if (e.shiftKey && key === 'ArrowDown' && onChangeSelectedDocIds) {
+        const anchor = anchorDocId ?? selectedDocId ?? nextDoc.document_id;
+        anchorDocId = anchor;
+        const anchorIdx = documents.findIndex((d) => d.document_id === anchor);
+        if (anchorIdx >= 0) {
+          const lo = Math.min(anchorIdx, nextIdx);
+          const hi = Math.max(anchorIdx, nextIdx);
+          onChangeSelectedDocIds(documents.slice(lo, hi + 1).map((d) => d.document_id));
+        }
+      } else {
+        anchorDocId = nextDoc.document_id;
+        if (selectedDocIds.length > 0) onChangeSelectedDocIds?.([]);
+      }
+      onSelectDoc(nextDoc);
+      return;
+    }
+
+    if (key === 'ArrowUp' || (low === 'k' && !e.shiftKey)) {
+      e.preventDefault();
+      const nextIdx = curIdx < 0 ? len - 1 : Math.max(0, curIdx - 1);
+      const nextDoc = documents[nextIdx];
+      if (e.shiftKey && key === 'ArrowUp' && onChangeSelectedDocIds) {
+        const anchor = anchorDocId ?? selectedDocId ?? nextDoc.document_id;
+        anchorDocId = anchor;
+        const anchorIdx = documents.findIndex((d) => d.document_id === anchor);
+        if (anchorIdx >= 0) {
+          const lo = Math.min(anchorIdx, nextIdx);
+          const hi = Math.max(anchorIdx, nextIdx);
+          onChangeSelectedDocIds(documents.slice(lo, hi + 1).map((d) => d.document_id));
+        }
+      } else {
+        anchorDocId = nextDoc.document_id;
+        if (selectedDocIds.length > 0) onChangeSelectedDocIds?.([]);
+      }
+      onSelectDoc(nextDoc);
+      return;
+    }
+
+    if (key === 'Home') {
+      e.preventDefault();
+      const first = documents[0];
+      anchorDocId = first.document_id;
+      if (selectedDocIds.length > 0) onChangeSelectedDocIds?.([]);
+      onSelectDoc(first);
+      return;
+    }
+
+    if (key === 'End') {
+      e.preventDefault();
+      const last = documents[len - 1];
+      anchorDocId = last.document_id;
+      if (selectedDocIds.length > 0) onChangeSelectedDocIds?.([]);
+      onSelectDoc(last);
+      return;
+    }
+
+    if (curIdx < 0) return;
+    const activeDoc = documents[curIdx];
+
+    if (key === 'Enter') {
+      // Do not intercept Enter if user explicitly focused an inner action button (star/verify/MSC)
+      if (target && target.tagName === 'BUTTON') return;
+      e.preventDefault();
+      onOpenDoc(activeDoc);
+      return;
+    }
+
+    if (low === 's' && !e.shiftKey && onToggleStarred) {
+      e.preventDefault();
+      void onToggleStarred(activeDoc.document_id, !activeDoc.is_starred);
+      return;
+    }
+
+    if (low === 'v' && !e.shiftKey) {
+      if (selectedDocIds.length >= 2 && onBatchSetVerified) {
+        e.preventDefault();
+        const selectedDocs = documents.filter((d) => selectedIdSet.has(d.document_id));
+        const anyUnverified = selectedDocs.some((d) => !d.metadata_verified);
+        void runBatch(() => onBatchSetVerified(selectedDocIds, anyUnverified));
+        return;
+      }
+      if (onToggleVerified) {
+        e.preventDefault();
+        void onToggleVerified(activeDoc.document_id, !activeDoc.metadata_verified);
+        return;
+      }
+    }
+
+    if (low === 'r' && !e.shiftKey && onSetReadingStatus) {
+      e.preventDefault();
+      void onSetReadingStatus(activeDoc.document_id, nextReadingStatus(activeDoc.reading_status));
+    }
   }
 
   async function runBatch(fn: () => Promise<void>) {
@@ -357,7 +486,14 @@
   <div class="list-header">
     <div class="list-header-top">
       <strong>{tr(lang, 'catalogHeader')} ({documents.length})</strong>
-      <span class="hint">{tr(lang, 'catalogHint')}</span>
+      <span
+        class="hint"
+        title={lang === 'en'
+          ? 'Keyboard when focused: ↑/↓ or j/k navigate · Enter open · S star · V verify · R reading status'
+          : 'Tastiera con focus: ↑/↓ o j/k scorri · Invio apri · S preferito · V verificato · R stato lettura'}
+      >
+        {tr(lang, 'catalogHint')}
+      </span>
     </div>
     <div class="list-controls">
       <div class="seg-group" role="group" aria-label={lang === 'en' ? 'Filter document type' : 'Filtra tipo documento'}>
@@ -457,7 +593,11 @@
       </div>
     </div>
     {#if selectedDocIds.length >= 2}
-      <div class="batch-bar" role="toolbar" aria-label="Azioni multiple">
+      <div
+        class="batch-bar"
+        role="toolbar"
+        aria-label={lang === 'en' ? 'Batch actions' : 'Azioni multiple'}
+      >
         <span class="batch-count">{selectedDocIds.length} {tr(lang, 'batchSelectedCount')}</span>
         {#if onBatchAddTag}
           <button
@@ -590,20 +730,31 @@
       {tr(lang, 'emptyCatalog')}
     </div>
   {:else}
-    <div class="rows" bind:this={rowsEl} onscroll={handleRowsScroll}>
+    <div
+      class="rows"
+      bind:this={rowsEl}
+      role="listbox"
+      tabindex="0"
+      aria-label={tr(lang, 'catalogHeader')}
+      aria-activedescendant={selectedDocId !== null ? `doc-row-${selectedDocId}` : undefined}
+      onscroll={handleRowsScroll}
+      onkeydown={handleListKeydown}
+    >
       <div style="padding-top: {virtualWindow.topPad}px; padding-bottom: {virtualWindow.bottomPad}px;">
       {#each virtualWindow.items as doc (`${doc.document_id}-${doc.file_id}`)}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
         <div
+          id={`doc-row-${doc.document_id}`}
           use:measureRow={doc.document_id}
           class="doc-row"
           class:selected={doc.document_id === selectedDocId || selectedIdSet.has(doc.document_id)}
           class:multi-selected={selectedIdSet.size >= 2 && selectedIdSet.has(doc.document_id)}
           class:unavailable={!doc.is_available}
-          role="button"
-          tabindex="0"
+          role="option"
+          aria-selected={doc.document_id === selectedDocId || selectedIdSet.has(doc.document_id)}
+          tabindex="-1"
           onclick={(e) => handleRowClick(e, doc)}
           ondblclick={() => onOpenDoc(doc)}
-          onkeydown={(e) => e.key === 'Enter' && onOpenDoc(doc)}
           oncontextmenu={(e) => {
             e.preventDefault();
             onSelectDoc(doc);
@@ -757,7 +908,9 @@
           {#if doc.authors_summary || doc.year || doc.page_count}
             <div class="doc-bib">
               {#if doc.authors_summary || doc.year}
-                <span>{doc.authors_summary || 'Autore sconosciuto'}</span>
+                <span>
+                  {doc.authors_summary || (lang === 'en' ? 'Unknown author' : 'Autore sconosciuto')}
+                </span>
                 {#if doc.year}
                   <span> · {doc.year}</span>
                 {/if}
@@ -932,6 +1085,13 @@
     overflow-y: auto;
     flex: 1;
     contain: content;
+  }
+  .rows:focus {
+    outline: none;
+  }
+  .rows:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
   .doc-row {
     padding: var(--list-item-pad-y) var(--list-item-pad-x);

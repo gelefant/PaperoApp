@@ -13,7 +13,9 @@ use papero_core::db::repos::collections::{
 };
 use papero_core::extract::ocr::enqueue_ocr_for_documents;
 use papero_core::metadata::relations::{
-    build_catalog_citation_graph, build_collection_citation_graph, CollectionCitationGraph,
+    build_catalog_citation_graph, build_collection_citation_graph, compute_citation_graph_layout,
+    CitationGraphLayoutMode, CitationGraphLayoutResult, CollectionCitationGraph,
+    GraphLayoutEdgeInput, GraphLayoutNodeInput,
 };
 use papero_core::metadata::resolver::set_document_metadata_verified;
 use papero_core::ml::ModelProfile;
@@ -492,10 +494,66 @@ pub async fn get_catalog_citation_graph_cmd(
 ) -> Result<CollectionCitationGraph, String> {
     let db = Arc::clone(&state.db);
     let inc = include_isolated.unwrap_or(false);
-    let cap = max_nodes.unwrap_or(300);
+    let cap = max_nodes.unwrap_or(600);
     tokio::task::spawn_blocking(move || {
         build_catalog_citation_graph(&db, inc, cap).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn compute_citation_graph_layout_cmd(
+    nodes: Vec<GraphLayoutNodeInput>,
+    edges: Vec<GraphLayoutEdgeInput>,
+    mode: CitationGraphLayoutMode,
+    spacing: Option<f64>,
+) -> Result<CitationGraphLayoutResult, String> {
+    let sp = spacing.unwrap_or(1.3);
+    tokio::task::spawn_blocking(move || compute_citation_graph_layout(&nodes, &edges, mode, sp))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn export_citation_graph_file_cmd(
+    state: State<'_, Arc<AppState>>,
+    output_path: String,
+    bytes: Vec<u8>,
+) -> Result<usize, String> {
+    let trimmed = output_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Empty export path".to_string());
+    }
+    let path = std::path::PathBuf::from(&trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "svg" && ext != "png" {
+        return Err("Only .svg and .png citation graph exports are supported.".to_string());
+    }
+    let st = Arc::clone(&state);
+    let len = bytes.len();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let roots: Vec<String> = {
+            let r = st.db.reader();
+            papero_core::db::repos::roots::list_source_roots(&r)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|sr| sr.root_path)
+                .collect()
+        };
+        papero_core::metadata::io::assert_path_outside_source_roots(
+            &path,
+            &roots,
+            "citation graph export",
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(&path, &bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(len)
 }

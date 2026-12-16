@@ -656,10 +656,10 @@ pub async fn export_annotated_pdf_cmd(
                 .ok_or_else(|| format!("file {file_id} not found"))?
         };
         if !info.format.eq_ignore_ascii_case("pdf") {
-            return Err("L'esportazione della copia annotata è supportata solo per file PDF.".to_string());
+            return Err("Exporting an annotated copy is only supported for PDF files.".to_string());
         }
         if !info.is_available {
-            return Err("Cartella sorgente non raggiungibile.".to_string());
+            return Err("Source folder unreachable.".to_string());
         }
         let anns = {
             let r = st.db.reader();

@@ -407,7 +407,7 @@ pub async fn update_backup_now_cmd(
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| {
-                "Nessun percorso di backup configurato. Crea prima un backup.".to_string()
+                "No backup path configured yet. Create a backup first.".to_string()
             })?
     };
     AppState::run_backup_and_record(&state, &dest).await
@@ -581,14 +581,16 @@ pub async fn check_app_update_cmd(
 #[tauri::command]
 pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
     let trimmed = url.trim();
-    if (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(
-            "Solo link http:// o https:// validi possono essere aperti nel browser.".to_string(),
-        );
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Only valid http:// or https:// URLs can be opened in the browser.".to_string());
     }
-    let u = trimmed.to_string();
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| {
+        "Only valid http:// or https:// URLs can be opened in the browser.".to_string()
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err("Only valid http:// or https:// URLs can be opened in the browser.".to_string());
+    }
+    let u = parsed.to_string();
     tokio::task::spawn_blocking(move || open_with_os_default(Path::new(&u)).map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())?

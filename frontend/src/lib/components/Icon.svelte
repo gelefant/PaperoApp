@@ -29,6 +29,7 @@
     | 'grip-vertical'
     | 'highlighter'
     | 'info'
+    | 'layers'
     | 'lock'
     | 'more-horizontal'
     | 'more-vertical'
@@ -265,6 +266,10 @@
     <rect x="14" y="4.5" width="4" height="15" rx="1" fill="currentColor" stroke="none" />
   {:else if name === 'stop'}
     <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />
+  {:else if name === 'layers'}
+    <polygon points="12 2 2 7 12 12 22 7 12 2" />
+    <polyline points="2 12 12 17 22 12" />
+    <polyline points="2 17 12 22 22 17" />
   {/if}
 </svg>
 

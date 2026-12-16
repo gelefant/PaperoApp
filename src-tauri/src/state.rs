@@ -625,14 +625,14 @@ impl AppState {
                         .map_err(|e| e.to_string())?
                         .into_iter()
                         .find(|c| c.id == collection_id)
-                        .ok_or_else(|| format!("Collezione {collection_id} non trovata."))?;
+                        .ok_or_else(|| format!("Collection {collection_id} not found."))?;
                     let target = col
                         .bib_sync_path
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
-                            "Nessun file .bib associato a questa collezione.".to_string()
+                            "No .bib file linked to this collection.".to_string()
                         })?
                         .to_string();
                     let roots = list_source_roots(&r).unwrap_or_default();
@@ -715,8 +715,7 @@ impl AppState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        "Nessun file .bib configurato per la sincronizzazione automatica."
-                            .to_string()
+                        "No .bib file configured for automatic synchronization.".to_string()
                     })?
                     .to_string();
 

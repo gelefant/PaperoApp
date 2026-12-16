@@ -953,6 +953,8 @@ export interface CitationGraphNode {
   authors_summary: string;
   year: number | null;
   work_type: string;
+  msc_primary?: string | null;
+  tags?: string[];
   in_collection: boolean;
   in_degree: number;
   out_degree: number;
@@ -971,4 +973,37 @@ export interface CollectionCitationGraph {
   edges: CitationGraphEdge[];
   total_documents?: number;
   truncated_nodes?: number;
+}
+
+export type CitationGraphLayoutMode = 'chronological' | 'abstract';
+
+export interface GraphLayoutNodeInput {
+  document_id: number;
+  year: number | null;
+  in_degree: number;
+  out_degree: number;
+}
+
+export interface GraphLayoutEdgeInput {
+  source_doc_id: number;
+  target_doc_id: number;
+}
+
+export interface GraphLayoutNodePos {
+  document_id: number;
+  x: number;
+  y: number;
+  r: number;
+}
+
+export interface GraphLayoutYearTick {
+  year: number;
+  x: number;
+}
+
+export interface CitationGraphLayoutResult {
+  width: number;
+  height: number;
+  nodes: GraphLayoutNodePos[];
+  year_ticks: GraphLayoutYearTick[];
 }

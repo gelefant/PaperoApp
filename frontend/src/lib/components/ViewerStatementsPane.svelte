@@ -136,7 +136,7 @@
     </div>
   {:else}
     <div class="stmt-list">
-      {#each filtered as st (st.passage_id)}
+      {#each filtered as st, idx (`${st.passage_id}-${idx}`)}
         <button
           type="button"
           class="stmt-card"

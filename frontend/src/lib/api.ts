@@ -505,10 +505,27 @@ export const api = {
       collectionId,
       includeNeighbors,
     }),
-  getCatalogCitationGraph: (includeIsolated = false, maxNodes = 300) =>
+  getCatalogCitationGraph: (includeIsolated = false, maxNodes = 600) =>
     invoke<import('./types').CollectionCitationGraph>('get_catalog_citation_graph_cmd', {
       includeIsolated,
       maxNodes,
+    }),
+  computeCitationGraphLayout: (
+    nodes: import('./types').GraphLayoutNodeInput[],
+    edges: import('./types').GraphLayoutEdgeInput[],
+    mode: import('./types').CitationGraphLayoutMode,
+    spacing = 1.35
+  ) =>
+    invoke<import('./types').CitationGraphLayoutResult>('compute_citation_graph_layout_cmd', {
+      nodes,
+      edges,
+      mode,
+      spacing,
+    }),
+  exportCitationGraphFile: (outputPath: string, bytes: Uint8Array) =>
+    invoke<number>('export_citation_graph_file_cmd', {
+      outputPath,
+      bytes: Array.from(bytes),
     }),
   upsertReadingState: (fileId: number, patch: ReadingStatePatch) =>
     invoke<FileReadingState>('upsert_reading_state_cmd', { fileId, patch }),

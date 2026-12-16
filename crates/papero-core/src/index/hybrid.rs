@@ -377,14 +377,15 @@ where
     if effective_filter.has_statement_filter() {
         fused.retain(|c| {
             hydrated.get(&c.passage_id).is_some_and(|row| {
-                let effective_kind = row
-                    .statement_kind
-                    .as_deref()
-                    .or_else(|| {
-                        crate::extract::statements::detect_math_statement(&row.text_content)
-                            .map(|s| s.kind)
-                    });
-                effective_filter.matches_statement_kind(effective_kind)
+                let detected =
+                    crate::extract::statements::detect_all_math_statements(&row.text_content);
+                if !detected.is_empty() {
+                    detected
+                        .iter()
+                        .any(|s| effective_filter.matches_statement_kind(Some(s.kind)))
+                } else {
+                    effective_filter.matches_statement_kind(row.statement_kind.as_deref())
+                }
             })
         });
         if fused.is_empty() {
@@ -682,8 +683,20 @@ pub fn search_bm25_filtered(
     let mut docs = hydrate_bm25_results(conn, &hits)?;
     if has_stmt_filter {
         for doc in &mut docs {
-            doc.passages
-                .retain(|p| filter.matches_statement_kind(p.statement_kind.as_deref()));
+            doc.passages.retain_mut(|p| {
+                let detected =
+                    crate::extract::statements::detect_all_math_statements(&p.text_content);
+                if let Some(matched) = detected
+                    .into_iter()
+                    .find(|s| filter.matches_statement_kind(Some(s.kind)))
+                {
+                    p.statement_kind = Some(matched.kind.to_string());
+                    p.statement_label = Some(matched.label);
+                    true
+                } else {
+                    filter.matches_statement_kind(p.statement_kind.as_deref())
+                }
+            });
             doc.max_score = doc.passages.first().map(|p| p.score).unwrap_or(0.0);
         }
         docs.retain(|d| !d.passages.is_empty());
@@ -1716,7 +1729,7 @@ mod tests {
         assert_eq!(stmt_hits[0].passages.len(), 1);
         assert_eq!(
             stmt_hits[0].passages[0].statement_label.as_deref(),
-            Some("Theorem 3.2")
+            Some("Theorem 3.2 (Compact Resolvent)")
         );
         assert_eq!(
             stmt_hits[0].passages[0].statement_kind.as_deref(),

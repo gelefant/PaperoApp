@@ -239,7 +239,7 @@ pub async fn trigger_rescan(
                     .copied()
                     .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("unknown rescan panic");
-                let msg = format!("Errore interno durante la scansione: {detail}");
+                let msg = format!("Internal error during folder scan: {detail}");
                 let _ = on_event_err.send(ScanProgressEvent::Error {
                     message: msg.clone(),
                 });

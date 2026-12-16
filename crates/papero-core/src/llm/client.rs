@@ -85,52 +85,52 @@ pub fn map_provider_http_error(
     let low = body.to_ascii_lowercase();
     let msg = match status.as_u16() {
         401 => format!(
-            "{}: chiave API non valida o scaduta (HTTP 401). Verifica la chiave nelle Impostazioni. [{detail}]",
+            "{}: invalid or expired API key (HTTP 401). Check your key in Settings. [{detail}]",
             provider.display_name()
         ),
         402 => format!(
-            "{}: credito esaurito o fatturazione richiesta (HTTP 402). Controlla il tuo account provider. [{detail}]",
+            "{}: insufficient balance or billing required (HTTP 402). Check your provider account. [{detail}]",
             provider.display_name()
         ),
         403 => {
             if low.contains("quota") || low.contains("billing") || low.contains("credit") {
                 format!(
-                    "{}: accesso negato / credito o quota insufficiente (HTTP 403). [{detail}]",
+                    "{}: access denied / insufficient credit or quota (HTTP 403). [{detail}]",
                     provider.display_name()
                 )
             } else {
                 format!(
-                    "{}: chiave API priva dei permessi necessari (HTTP 403). [{detail}]",
+                    "{}: API key lacks required permissions (HTTP 403). [{detail}]",
                     provider.display_name()
                 )
             }
         }
         429 => {
             let wait_hint = retry_after
-                .map(|v| format!(" Riprova tra {v}s."))
+                .map(|v| format!(" Retry in {v}s."))
                 .unwrap_or_default();
             if provider == LlmProvider::Gemini {
                 format!(
-                    "Google Gemini API: limite di richieste o quota gratuita raggiunto (HTTP 429).{wait_hint} Attendi oppure riduci max passaggi/token. [{detail}]"
+                    "Google Gemini API: rate limit or free-tier quota reached (HTTP 429).{wait_hint} Wait a moment or reduce max passages/tokens. [{detail}]"
                 )
             } else if low.contains("insufficient_quota") || low.contains("credit") {
                 format!(
-                    "{}: credito esaurito sul tuo account API (HTTP 429). [{detail}]",
+                    "{}: API account credit exhausted (HTTP 429). [{detail}]",
                     provider.display_name()
                 )
             } else {
                 format!(
-                    "{}: limite di velocità API raggiunto (HTTP 429).{wait_hint} [{detail}]",
+                    "{}: API rate limit reached (HTTP 429).{wait_hint} [{detail}]",
                     provider.display_name()
                 )
             }
         }
         404 => format!(
-            "{}: modello o endpoint non trovato (HTTP 404). Aggiorna la lista modelli. [{detail}]",
+            "{}: model or endpoint not found (HTTP 404). Refresh the model list. [{detail}]",
             provider.display_name()
         ),
         code => format!(
-            "{}: errore HTTP {code} dalla API. [{detail}]",
+            "{}: HTTP {code} error from API. [{detail}]",
             provider.display_name()
         ),
     };
@@ -180,11 +180,11 @@ pub async fn list_models(
     let resp = req.send().await.map_err(|e| {
         if provider == LlmProvider::Ollama {
             CoreError::Network(format!(
-                "Ollama non raggiungibile su {base}: verifica che Ollama sia in esecuzione ({e})"
+                "Ollama unreachable at {base}: check that Ollama is running ({e})"
             ))
         } else {
             CoreError::Network(format!(
-                "{}: errore di rete: {}",
+                "{}: network error: {}",
                 provider.display_name(),
                 sanitize_error_snippet(&e.to_string(), api_key)
             ))
@@ -298,7 +298,7 @@ pub async fn verify_provider_key(
             provider,
             models_count: models.len(),
             message: format!(
-                "{}: connessione riuscita ({} modelli disponibili).",
+                "{}: connection succeeded ({} models available).",
                 provider.display_name(),
                 models.len()
             ),
@@ -655,7 +655,7 @@ async fn invoke_provider_chat(
 
     let resp = req.send().await.map_err(|e| {
         CoreError::Network(format!(
-            "{}: errore di rete: {}",
+            "{}: network error: {}",
             provider.display_name(),
             sanitize_error_snippet(&e.to_string(), api_key)
         ))
@@ -724,7 +724,7 @@ where
 
     let resp = req.send().await.map_err(|e| {
         CoreError::Network(format!(
-            "{}: errore di rete: {}",
+            "{}: network error: {}",
             provider.display_name(),
             sanitize_error_snippet(&e.to_string(), api_key)
         ))
@@ -756,7 +756,7 @@ where
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| {
             CoreError::Network(format!(
-                "{}: stream interrotto: {}",
+                "{}: stream interrupted: {}",
                 provider.display_name(),
                 sanitize_error_snippet(&e.to_string(), api_key)
             ))
@@ -1316,7 +1316,7 @@ async fn send_vision_transcription(
 
     let resp = req.send().await.map_err(|e| {
         CoreError::Network(format!(
-            "{}: errore di rete: {}",
+            "{}: network error: {}",
             provider.display_name(),
             sanitize_error_snippet(&e.to_string(), api_key)
         ))

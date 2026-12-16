@@ -7,6 +7,20 @@
   import { normalizeLang, tr } from './lib/i18n';
   import { createLayoutState } from './lib/layoutState.svelte';
   import { createViewerTabsState } from './lib/viewerTabsState.svelte';
+  import { createToastState } from './lib/toastState.svelte';
+  import { createBackupController } from './lib/backupController.svelte';
+  import { createLlmController } from './lib/llmController.svelte';
+  import { createCollectionBibController } from './lib/collectionBibController.svelte';
+  import {
+    buildActiveContentFilter,
+    buildActiveContentFilterChips,
+    buildPaletteActions,
+    computeCatalogStats,
+    formatActivePriorityChain,
+    hasSidebarFilter,
+    parseDetachedWindowParams,
+    pruneInvalidSidebarFilters,
+  } from './lib/appHelpers';
   import type {
     AnnotationSearchHit,
     BackupReport,
@@ -14,7 +28,6 @@
     CitationLinkItem,
     CollectionView,
     ContentSearchDocResult,
-    ContentSearchFilter,
     ContentSearchPassageHit,
     DocumentListItem,
     DocumentMetadataView,
@@ -24,10 +37,7 @@
     EmbedProgressStatus,
     ExternalReaderPreset,
     HybridSearchStats,
-    LlmAnswerResult,
     LlmCitation,
-    LlmPromptPreview,
-    LlmProvider,
     ManualMetadataEdit,
     MetadataSearchFilter,
     MlEnvironmentStatus,
@@ -52,33 +62,25 @@
   } from './lib/types';
   import TopBar from './lib/components/TopBar.svelte';
   import LeftSidebar from './lib/components/LeftSidebar.svelte';
-  import DocumentList from './lib/components/DocumentList.svelte';
-  import ContentResults from './lib/components/ContentResults.svelte';
-  import NotesSearchResults from './lib/components/NotesSearchResults.svelte';
+  import CatalogPane from './lib/components/CatalogPane.svelte';
   import ViewerTabs from './lib/components/ViewerTabs.svelte';
   import UnifiedViewer from './lib/components/UnifiedViewer.svelte';
   import ContextMenu, { type ContextTarget } from './lib/components/ContextMenu.svelte';
   import RightInspector from './lib/components/RightInspector.svelte';
-  import CommandPalette, { type PaletteAction } from './lib/components/CommandPalette.svelte';
-  import ToastStack, { type ToastItem } from './lib/components/ToastStack.svelte';
+  import CommandPalette from './lib/components/CommandPalette.svelte';
+  import ToastStack from './lib/components/ToastStack.svelte';
   import StatusBar, { type BackgroundProgress } from './lib/components/StatusBar.svelte';
   import Icon from './lib/components/Icon.svelte';
+  import CollectionBibModal from './lib/components/CollectionBibModal.svelte';
+  import CloudConsentModal from './lib/components/CloudConsentModal.svelte';
+  import UnsavedMetadataModal from './lib/components/UnsavedMetadataModal.svelte';
 
   // Check if launched as a detached viewer window (`?viewerFileId=...&page=...`)
-  const urlParams = new URLSearchParams(window.location.search);
-  const detachedFileId = urlParams.has('viewerFileId')
-    ? Number(urlParams.get('viewerFileId'))
-    : null;
-  const detachedPage = Number(urlParams.get('page') ?? '1') || 1;
-  function parseDetachedBboxes(): NormalizedRect[] {
-    if (!urlParams.has('bboxes')) return [];
-    try {
-      return JSON.parse(urlParams.get('bboxes') ?? '[]');
-    } catch {
-      return [];
-    }
-  }
-  const detachedBboxes = parseDetachedBboxes();
+  const {
+    fileId: detachedFileId,
+    page: detachedPage,
+    bboxes: detachedBboxes,
+  } = parseDetachedWindowParams(window.location.search);
 
   let roots = $state.raw<SourceRoot[]>([]);
   let documents = $state.raw<DocumentListItem[]>([]);
@@ -101,69 +103,15 @@
   let duplicateGroups = $state.raw<DuplicateGroupView[]>([]);
   let scanningDedup = $state(false);
   const layout = createLayoutState();
-  const viewerTabs = createViewerTabsState();
+  const viewerTabs = createViewerTabsState({ persist: detachedFileId === null });
 
   let scanning = $state(false);
   let scanPaused = $state(false);
   let scanProgressText = $state('');
   let bulkMetaProgress = $state<BackgroundProgress | null>(null);
   let ocrProgress = $state<BackgroundProgress | null>(null);
-  let toasts = $state<ToastItem[]>([]);
-  let nextToastId = 1;
-  const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
-
-  function dismissToast(id: number) {
-    const t = toastTimers.get(id);
-    if (t) {
-      clearTimeout(t);
-      toastTimers.delete(id);
-    }
-    toasts = toasts.filter((item) => item.id !== id);
-  }
-
-  function scheduleToastDismiss(id: number, ms: number) {
-    const prev = toastTimers.get(id);
-    if (prev) clearTimeout(prev);
-    const timer = setTimeout(() => {
-      toastTimers.delete(id);
-      toasts = toasts.filter((item) => item.id !== id);
-    }, ms);
-    toastTimers.set(id, timer);
-  }
-
-  function setToastHover(id: number, hovered: boolean) {
-    if (hovered) {
-      const prev = toastTimers.get(id);
-      if (prev) {
-        clearTimeout(prev);
-        toastTimers.delete(id);
-      }
-    } else {
-      const found = toasts.find((t) => t.id === id);
-      if (found) {
-        scheduleToastDismiss(id, found.kind === 'error' ? 3500 : 2200);
-      }
-    }
-  }
-
-  function pushToast(
-    message: string,
-    kind: ToastItem['kind'] = 'info',
-    durationMs?: number
-  ) {
-    const trimmed = message.trim();
-    if (!trimmed) return;
-    // Deduplicate consecutive identical messages by refreshing timer
-    const existing = toasts.find((t) => t.message === trimmed && t.kind === kind);
-    const ms = durationMs ?? (kind === 'error' ? 6200 : kind === 'warn' ? 4600 : 3600);
-    if (existing) {
-      scheduleToastDismiss(existing.id, ms);
-      return;
-    }
-    const id = nextToastId++;
-    toasts = [...toasts.slice(-3), { id, message: trimmed, kind }];
-    scheduleToastDismiss(id, ms);
-  }
+  const toastState = createToastState();
+  const pushToast = toastState.push;
   let mscTree = $state.raw<MscTreeNode[]>([]);
   let clusters = $state.raw<TopicClusterView[]>([]);
   let tags = $state.raw<TagSummary[]>([]);
@@ -185,9 +133,6 @@
   let citationGraphModal = $state<
     { mode: 'collection'; collection: CollectionView } | { mode: 'catalog' } | null
   >(null);
-  let collectionBibModal = $state<CollectionView | null>(null);
-  let collectionBibBusy = $state(false);
-  let collectionBibErr = $state('');
   let updateInfo = $state<UpdateCheckResult | null>(null);
   let contextTarget = $state<ContextTarget | null>(null);
   let topBarRef = $state<{ focusSearch?: () => void } | null>(null);
@@ -203,17 +148,28 @@
   let unreachableBannerDismissed = $state(false);
   let unreachableRoots = $derived(roots.filter((r) => !r.is_reachable));
   let ocrStatus = $state<OcrEnvironmentStatus | null>(null);
-  let llmPreview = $state<LlmPromptPreview | null>(null);
-  let llmAnswer = $state<LlmAnswerResult | null>(null);
-  let llmStreamText = $state('');
-  let llmLoading = $state(false);
-  let llmError = $state('');
-  let cloudConsentModal = $state<{ provider: LlmProvider; preview: LlmPromptPreview } | null>(null);
-  let backupBusy = $state(false);
-  let backupDialogOpen = false;
-  let backupNotice = $state('');
-  let backupError = $state('');
   let lang = $derived(normalizeLang(settings?.ui_language));
+
+  const llm = createLlmController({
+    getSettings: () => settings,
+    setSettings: (next) => (settings = next),
+    getSearchResults: () => searchResults,
+    getQuery: () => query,
+    getCommittedQuery: () => committedContentQuery,
+  });
+
+  const backup = createBackupController({
+    getLang: () => lang,
+    getSettings: () => settings,
+    setSettings: (next) => (settings = next),
+    pushToast,
+  });
+
+  const collectionBib = createCollectionBibController({
+    getLang: () => lang,
+    refreshTaxonomy,
+    pushToast,
+  });
   let unlistenFs: UnlistenFn | null = null;
   let unlistenBackup: UnlistenFn | null = null;
   let unlistenDuplicates: UnlistenFn | null = null;
@@ -251,43 +207,7 @@
 
   let selectedDocId = $state<number | null>(null);
 
-  const catalogStats = $derived.by(() => {
-    const byDocId = new Map<number, DocumentListItem>();
-    const byFileId = new Map<number, DocumentListItem>();
-    const verifiedDocIds = new Set<number>();
-    let unverifiedCount = 0;
-    let unresolvedCount = 0;
-    let readingCount = 0;
-    let starredCount = 0;
-    let recentCount = 0;
-
-    for (const d of allDocuments) {
-      byDocId.set(d.document_id, d);
-      byFileId.set(d.file_id, d);
-      if (d.reading_status === 'reading') readingCount++;
-      if (d.is_starred) starredCount++;
-      if (d.last_opened_at !== null && d.last_opened_at !== undefined) recentCount++;
-      if (d.metadata_verified) {
-        verifiedDocIds.add(d.document_id);
-      } else {
-        unverifiedCount++;
-        if (!d.metadata_source || d.metadata_source === 'heuristic') {
-          unresolvedCount++;
-        }
-      }
-    }
-
-    return {
-      byDocId,
-      byFileId,
-      verifiedDocIds,
-      unverifiedCount,
-      unresolvedCount,
-      readingCount,
-      starredCount,
-      recentCount,
-    };
-  });
+  const catalogStats = $derived.by(() => computeCatalogStats(allDocuments));
 
   const selectedFileId = $derived(
     selectedDocId !== null
@@ -343,112 +263,22 @@
     savedSearches = saved;
   }
 
-  function hasSidebarFilter() {
-    return Boolean(
-      metaFilter.msc_prefix ||
-        metaFilter.cluster_id ||
-        metaFilter.tag ||
-        metaFilter.root_id ||
-        metaFilter.collection_id ||
-        metaFilter.reading_status ||
-        metaFilter.starred_only ||
-        metaFilter.recent_only ||
-        metaFilter.author ||
-        metaFilter.year_from !== null && metaFilter.year_from !== undefined ||
-        metaFilter.year_to !== null && metaFilter.year_to !== undefined
-    );
-  }
-
-  function resolveStatementKinds(group: string): string[] | null {
-    switch (group) {
-      case 'theorem':
-        return ['theorem', 'lemma', 'proposition', 'corollary'];
-      case 'definition':
-        return ['definition'];
-      case 'remark':
-        return ['remark'];
-      case 'example':
-        return ['example'];
-      case 'conjecture':
-        return ['conjecture'];
-      default:
-        return null;
-    }
-  }
-
-  /** Builds ContentSearchFilter propagating MSC2020, Tag, Cluster, Collection, Author, Year, Root, Category, Reading, Starred & Statement subtypes. */
-  function buildActiveContentFilter(): ContentSearchFilter {
-    return {
-      root_ids: metaFilter.root_id ? [metaFilter.root_id] : null,
-      msc_prefix: metaFilter.msc_prefix || null,
-      tag: metaFilter.tag || null,
-      cluster_id: metaFilter.cluster_id ?? null,
-      collection_id: metaFilter.collection_id ?? null,
-      author: metaFilter.author || null,
-      year_from: metaFilter.year_from ?? null,
-      year_to: metaFilter.year_to ?? null,
-      work_category: activeWorkCategory !== 'all' ? activeWorkCategory : null,
-      reading_status: metaFilter.reading_status || null,
-      starred_only: metaFilter.starred_only ? true : null,
-      statements_only: statementsOnly,
-      statement_kinds: statementsOnly ? resolveStatementKinds(statementKindGroup) : null,
-    };
-  }
-
-  const activeContentFilterChips = $derived.by(() => {
-    const chips: string[] = [];
-    if (statementsOnly) {
-      const subLabel =
-        statementKindGroup === 'theorem'
-          ? tr(lang, 'stmtTheoremGroup')
-          : statementKindGroup === 'definition'
-            ? tr(lang, 'stmtDefinitions')
-            : statementKindGroup === 'remark'
-              ? tr(lang, 'stmtRemarks')
-              : statementKindGroup === 'example'
-                ? tr(lang, 'stmtExamples')
-                : statementKindGroup === 'conjecture'
-                  ? tr(lang, 'stmtConjectures')
-                  : tr(lang, 'statementsOnlyLabel');
-      chips.push(subLabel);
-    }
-    if (metaFilter.msc_prefix) chips.push(`MSC ${metaFilter.msc_prefix}`);
-    if (metaFilter.tag) chips.push(`#${metaFilter.tag}`);
-    if (metaFilter.cluster_id) {
-      const cl = clusters.find((c) => c.id === metaFilter.cluster_id);
-      chips.push(cl ? cl.label : `Cluster #${metaFilter.cluster_id}`);
-    }
-    if (metaFilter.collection_id) {
-      const col = collections.find((c) => c.id === metaFilter.collection_id);
-      chips.push(
-        col ? col.name : `${lang === 'en' ? 'Collection' : 'Collezione'} #${metaFilter.collection_id}`
-      );
-    }
-    if (metaFilter.root_id) {
-      const rt = roots.find((r) => r.id === metaFilter.root_id);
-      chips.push(rt ? rt.label : lang === 'en' ? 'Folder' : 'Cartella');
-    }
-    if (metaFilter.author) chips.push(`${lang === 'en' ? 'Author' : 'Autore'}: ${metaFilter.author}`);
-    if (metaFilter.year_from || metaFilter.year_to) {
-      chips.push(`${metaFilter.year_from ?? '…'}–${metaFilter.year_to ?? '…'}`);
-    }
-    if (metaFilter.reading_status) {
-      chips.push(
-        metaFilter.reading_status === 'reading'
-          ? tr(lang, 'statusReading')
-          : metaFilter.reading_status === 'read'
-            ? tr(lang, 'statusRead')
-            : tr(lang, 'statusUnread')
-      );
-    }
-    if (metaFilter.starred_only) chips.push(lang === 'en' ? '★ Starred' : '★ Preferiti');
-    return chips;
-  });
+  const activeContentFilterChips = $derived.by(() =>
+    buildActiveContentFilterChips({
+      lang,
+      metaFilter,
+      statementsOnly,
+      statementKindGroup,
+      clusters,
+      collections,
+      roots,
+    })
+  );
 
   function hasListFilterOrCustomSort() {
     return Boolean(
       searchMode === 'metadata' ||
-        hasSidebarFilter() ||
+        hasSidebarFilter(metaFilter) ||
         activeWorkCategory !== 'all' ||
         activeVerifiedFilter !== 'all' ||
         activeSortBy !== 'updated' ||
@@ -507,42 +337,16 @@
     roots = rList;
 
     // Clear any sidebar filter whose root, MSC2020 class, tag, or cluster no longer has documents
-    let filterChanged = false;
-    const nextFilter: MetadataSearchFilter = { ...metaFilter };
-    if (nextFilter.root_id && !rList.some((r) => r.id === nextFilter.root_id)) {
-      nextFilter.root_id = null;
-      filterChanged = true;
-    }
-    if (
-      nextFilter.tag &&
-      !tags.some((t) => t.name.toLowerCase() === nextFilter.tag!.toLowerCase())
-    ) {
-      nextFilter.tag = null;
-      filterChanged = true;
-    }
-    if (nextFilter.cluster_id && !clusters.some((c) => c.id === nextFilter.cluster_id)) {
-      nextFilter.cluster_id = null;
-      filterChanged = true;
-    }
-    if (nextFilter.collection_id && !collections.some((c) => c.id === nextFilter.collection_id)) {
-      nextFilter.collection_id = null;
-      filterChanged = true;
-    }
-    if (nextFilter.msc_prefix) {
-      const pfx = nextFilter.msc_prefix.toUpperCase();
-      const mscStillPopulated = mscTree.some(
-        (n) =>
-          n.total_count > 0 &&
-          (n.code.toUpperCase().startsWith(pfx) ||
-            n.children.some((ch) => ch.total_count > 0 && ch.code.toUpperCase().startsWith(pfx)))
-      );
-      if (!mscStillPopulated) {
-        nextFilter.msc_prefix = null;
-        filterChanged = true;
-      }
-    }
-    if (filterChanged) {
-      metaFilter = nextFilter;
+    const prunedFilter = pruneInvalidSidebarFilters(
+      metaFilter,
+      rList,
+      tags,
+      clusters,
+      collections,
+      mscTree
+    );
+    if (prunedFilter) {
+      metaFilter = prunedFilter;
     }
 
     await refreshDocuments(true);
@@ -550,7 +354,7 @@
     const allLibraryDocs = allDocuments;
 
     // Close viewer tabs pointing to files that were removed
-    viewerTabs.pruneRemovedFiles(catalogStats.byFileId);
+    viewerTabs.reconcileWithCatalog(allDocuments);
 
     if (selectedDocId !== null) {
       if (catalogStats.byDocId.has(selectedDocId) || allLibraryDocs.some((d) => d.document_id === selectedDocId)) {
@@ -652,16 +456,30 @@
   }
 
   async function handleRenameCollection(collectionId: number, name: string) {
-    await api.renameCollection(collectionId, name);
-    await refreshTaxonomy();
+    try {
+      await api.renameCollection(collectionId, name);
+      await refreshTaxonomy();
+    } catch (e) {
+      pushToast(
+        `${lang === 'en' ? 'Collection rename error' : 'Errore rinomina collezione'}: ${String(e)}`,
+        'error'
+      );
+    }
   }
 
   async function handleDeleteCollection(collectionId: number) {
-    await api.deleteCollection(collectionId);
-    if (metaFilter.collection_id === collectionId) {
-      metaFilter = { ...metaFilter, collection_id: null };
+    try {
+      await api.deleteCollection(collectionId);
+      if (metaFilter.collection_id === collectionId) {
+        metaFilter = { ...metaFilter, collection_id: null };
+      }
+      await Promise.all([refreshTaxonomy(), refreshDocuments()]);
+    } catch (e) {
+      pushToast(
+        `${lang === 'en' ? 'Collection delete error' : 'Errore eliminazione collezione'}: ${String(e)}`,
+        'error'
+      );
     }
-    await Promise.all([refreshTaxonomy(), refreshDocuments()]);
   }
 
   async function handleReorderCollections(orderedIds: number[]) {
@@ -779,195 +597,37 @@
     }
   }
 
-  async function handleConfigureCollectionBibSync(col: CollectionView) {
-    collectionBibErr = '';
-    collectionBibModal = col;
-  }
-
-  async function handleChooseCollectionBibPath() {
-    const col = collectionBibModal;
-    if (!col) return;
-    collectionBibBusy = true;
-    collectionBibErr = '';
-    try {
-      const safeName =
-        col.name
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9_-]+/g, '_')
-          .replace(/^_+|_+$/g, '') || `collezione_${col.id}`;
-      const chosen = await saveFileDialog({
-        defaultPath: col.bib_sync_path || `${safeName}.bib`,
-        filters: [{ name: 'BibTeX', extensions: ['bib'] }],
-      });
-      if (!chosen) return;
-      const updated = await api.setCollectionBibSync(col.id, chosen, true);
-      collectionBibModal = updated;
-      await refreshTaxonomy();
-      pushToast(
-        lang === 'en'
-          ? `Linked "${updated.name}" to ${chosen} (Auto-Sync active)`
-          : `Collezione «${updated.name}» collegata a ${chosen} (Auto-Sync attivo)`,
-        'success'
-      );
-    } catch (e) {
-      collectionBibErr = String(e);
-    } finally {
-      collectionBibBusy = false;
-    }
-  }
-
-  async function handleUnlinkCollectionBib() {
-    const col = collectionBibModal;
-    if (!col) return;
-    collectionBibBusy = true;
-    collectionBibErr = '';
-    try {
-      const updated = await api.setCollectionBibSync(col.id, null, false);
-      collectionBibModal = updated;
-      await refreshTaxonomy();
-      pushToast(
-        lang === 'en'
-          ? `Unlinked .bib auto-sync for "${updated.name}"`
-          : `Auto-Sync .bib scollegato per «${updated.name}»`,
-        'info'
-      );
-    } catch (e) {
-      collectionBibErr = String(e);
-    } finally {
-      collectionBibBusy = false;
-    }
-  }
-
-  async function handleSyncCollectionBibNow(col: CollectionView) {
-    collectionBibBusy = true;
-    collectionBibErr = '';
-    try {
-      const [path, count] = await api.syncCollectionBibtexNow(col.id);
-      pushToast(
-        lang === 'en'
-          ? `Synced ${count} entries from "${col.name}" to ${path}`
-          : `Sincronizzate ${count} voci di «${col.name}» in ${path}`,
-        'success'
-      );
-    } catch (e) {
-      const msg = String(e);
-      collectionBibErr = msg;
-      pushToast(msg, 'error');
-    } finally {
-      collectionBibBusy = false;
-    }
-  }
-
-  const paletteActions = $derived.by((): PaletteAction[] => {
-    const list: PaletteAction[] = [
-      {
-        id: 'catalog-graph',
-        label: lang === 'en' ? 'Catalog Citation Graph' : 'Grafo Citazioni Catalogo',
-        hint:
-          lang === 'en'
-            ? 'Visualize local citations across all papers & books'
-            : 'Visualizza la rete di citazioni di tutto il catalogo',
-        run: () => {
-          if (allDocuments.length > 0) {
-            citationGraphModal = { mode: 'catalog' };
-          }
-        },
+  const paletteActions = $derived.by(() =>
+    buildPaletteActions({
+      lang,
+      hasDocuments: allDocuments.length > 0,
+      zenMode: layout.zenMode,
+      catalogCollapsed: layout.catalogCollapsed,
+      scanning,
+      hasRoots: roots.length > 0,
+      hasViewerTabs: viewerTabs.tabs.length > 0,
+      selectedDocId,
+      selectedDocTitle: selectedMeta?.title ?? '',
+      bibtexAutoSyncPath:
+        settings?.bibtex_auto_sync_enabled && settings?.bibtex_auto_sync_path
+          ? settings.bibtex_auto_sync_path
+          : null,
+      onOpenCatalogGraph: () => (citationGraphModal = { mode: 'catalog' }),
+      onOpenClassics: () => (classicsModalOpen = true),
+      onToggleZen: handleToggleZenMode,
+      onToggleCatalog: () => layout.toggleCatalogCollapsed(),
+      onRescan: () => void handleRescan(),
+      onOpenSettings: () => {
+        settingsInitialTab = null;
+        settingsOpen = true;
       },
-      {
-        id: 'classics',
-        label: tr(lang, 'suggestedClassicsTitle'),
-        hint: lang === 'en' ? 'Missing most-cited papers & books' : 'Paper e libri più citati che mancano',
-        run: () => (classicsModalOpen = true),
-      },
-      {
-        id: 'zen',
-        label: layout.zenMode
-          ? lang === 'en'
-            ? 'Exit Zen reading mode'
-            : 'Esci da modalità lettura Zen'
-          : lang === 'en'
-            ? 'Enter Zen reading mode'
-            : 'Attiva modalità lettura Zen',
-        hint: '⌘\\',
-        run: handleToggleZenMode,
-      },
-      {
-        id: 'toggle-catalog',
-        label: layout.catalogCollapsed
-          ? tr(lang, 'expandCatalogTip')
-          : tr(lang, 'collapseCatalogTip'),
-        hint: '⇧⌘B',
-        run: () => layout.toggleCatalogCollapsed(),
-      },
-      {
-        id: 'rescan',
-        label: tr(lang, 'rescan'),
-        hint: '⌘R',
-        run: () => {
-          if (!scanning && roots.length > 0) void handleRescan();
-        },
-      },
-      {
-        id: 'settings',
-        label: tr(lang, 'settings'),
-        hint: '⌘,',
-        run: () => {
-          settingsInitialTab = null;
-          settingsOpen = true;
-        },
-      },
-      {
-        id: 'export-bib',
-        label: tr(lang, 'exportBib'),
-        hint: lang === 'en' ? 'Export visible catalog to .bib' : 'Esporta catalogo corrente in .bib',
-        run: () => void handleExportBibtex(),
-      },
-      {
-        id: 'backup',
-        label: tr(lang, 'createBackupBtn'),
-        hint: '.papero-backup',
-        run: () => void handleCreateBackup(),
-      },
-    ];
-    if (viewerTabs.tabs.length > 0) {
-      list.unshift({
-        id: 'close-tab',
-        label:
-          lang === 'en'
-            ? 'Close active viewer tab'
-            : 'Chiudi scheda aperta del visualizzatore',
-        hint: '⌘W',
-        run: () => closeActiveViewerTabFromShortcut(),
-      });
-    }
-    if (selectedDocId !== null) {
-      const docId = selectedDocId;
-      list.unshift({
-        id: 'copy-cite',
-        label: lang === 'en' ? 'Copy \\cite{key} of selected document' : 'Copia \\cite{key} del documento selezionato',
-        hint: selectedMeta?.title ?? '',
-        run: () => {
-          void api.getDocumentCiteKey(docId, metaFilter.collection_id ?? null).then(async (p) => {
-            await navigator.clipboard.writeText(p.cite_command);
-            pushToast(
-              lang === 'en' ? `Copied ${p.cite_command}` : `Copiato ${p.cite_command}`,
-              'success'
-            );
-          });
-        },
-      });
-    }
-    if (settings?.bibtex_auto_sync_enabled && settings?.bibtex_auto_sync_path) {
-      list.push({
-        id: 'sync-bib',
-        label: lang === 'en' ? 'Sync global .bib now' : 'Sincronizza file .bib globale ora',
-        hint: settings.bibtex_auto_sync_path,
-        run: () => void api.syncBibtexNow().catch(() => {}),
-      });
-    }
-    return list;
-  });
+      onExportBibtex: () => void handleExportBibtex(),
+      onCreateBackup: () => void backup.createBackup(),
+      onCloseActiveTab: () => closeActiveViewerTabFromShortcut(),
+      onCopyCiteKey: (docId) => void handleCopyCiteCommand(docId),
+      onSyncBibNow: () => void api.syncBibtexNow().catch(() => {}),
+    })
+  );
 
   async function handleSaveCurrentView(name: string) {
     const mode = searchResults !== null || searchMode === 'content' ? 'content' : 'metadata';
@@ -1054,15 +714,22 @@
     rawInput: string
   ): Promise<SmartPasteApplyResult> {
     fetchingMeta = true;
-    fetchStatusMsg = 'Riconoscimento identificatore / BibTeX…';
+    fetchStatusMsg =
+      lang === 'en'
+        ? 'Parsing identifier / BibTeX…'
+        : 'Riconoscimento identificatore / BibTeX…';
     try {
       const res = await api.applySmartPaste(docId, rawInput);
       selectedMeta = res.metadata;
       fetchStatusMsg =
         res.outcome?.status === 'updated'
-          ? `${res.summary} → aggiornato da ${res.outcome.source ?? 'fonte esterna'}.`
+          ? lang === 'en'
+            ? `${res.summary} → updated from ${res.outcome.source ?? 'external source'}.`
+            : `${res.summary} → aggiornato da ${res.outcome.source ?? 'fonte esterna'}.`
           : res.outcome?.status === 'candidates_found'
-            ? `${res.summary} → trovati ${res.outcome.candidates_count} candidati.`
+            ? lang === 'en'
+              ? `${res.summary} → found ${res.outcome.candidates_count} candidate(s).`
+              : `${res.summary} → trovati ${res.outcome.candidates_count} candidati.`
             : res.summary;
       await Promise.all([refreshDocuments(true), refreshTaxonomy()]);
       return res;
@@ -1332,7 +999,10 @@
     try {
       embedProgress = await api.setEmbedPaused(paused);
     } catch (e) {
-      pushToast(`Errore controllo embedding ML: ${String(e)}`, 'error');
+      pushToast(
+        `${lang === 'en' ? 'ML embedding control error' : 'Errore controllo embedding ML'}: ${String(e)}`,
+        'error'
+      );
     }
   }
 
@@ -1503,20 +1173,7 @@
 
     const unBk = await listen<BackupReport>('papero://backup-updated', async (ev) => {
       if (appDestroyed) return;
-      try {
-        settings = await api.getUiSettings();
-        const rep = ev.payload;
-        const kb = Math.max(1, Math.round(rep.total_bytes / 1024));
-        const msg =
-          lang === 'en'
-            ? `Backup updated (${rep.files_count} files, ${kb} KB) at ${rep.archive_path}`
-            : `Backup aggiornato (${rep.files_count} file, ${kb} KB) in ${rep.archive_path}`;
-        backupNotice = msg;
-        backupError = '';
-        pushToast(msg, 'success');
-      } catch {
-        // Ignore transient refresh race
-      }
+      await backup.onBackupUpdatedEvent(ev.payload);
     });
     if (appDestroyed) {
       unBk();
@@ -1565,8 +1222,8 @@
 
   onDestroy(() => {
     appDestroyed = true;
-    for (const timer of toastTimers.values()) clearTimeout(timer);
-    toastTimers.clear();
+    toastState.destroy();
+    llm.destroy();
     if (fsRefreshTimer) {
       clearTimeout(fsRefreshTimer);
       fsRefreshTimer = null;
@@ -1622,116 +1279,9 @@
     }
   }
 
-  async function refreshLlmPreview(): Promise<LlmPromptPreview | null> {
-    if (
-      !settings ||
-      settings.llm_provider === 'disabled' ||
-      !searchResults ||
-      searchResults.length === 0 ||
-      !query.trim()
-    ) {
-      llmPreview = null;
-      return null;
-    }
-    try {
-      const p = await api.previewLlmPrompt(query.trim(), searchResults);
-      llmPreview = p;
-      return p;
-    } catch {
-      llmPreview = null;
-      return null;
-    }
-  }
-
-  let llmStreamSeq = 0;
-  async function executeGenerateLlmAnswer() {
-    const activeQ = (committedContentQuery || query).trim();
-    if (!searchResults || searchResults.length === 0 || !activeQ) return;
-    const seq = ++llmStreamSeq;
-    llmLoading = true;
-    llmError = '';
-    llmAnswer = null;
-    llmStreamText = '';
-    let pendingDelta = '';
-    let deltaRaf: number | null = null;
-    const flushDelta = () => {
-      deltaRaf = null;
-      if (appDestroyed || seq !== llmStreamSeq) return;
-      if (pendingDelta) {
-        llmStreamText += pendingDelta;
-        pendingDelta = '';
-      }
-    };
-    try {
-      const ans = await api.generateLlmAnswerStream(activeQ, searchResults, (ev) => {
-        if (appDestroyed || seq !== llmStreamSeq) return;
-        if (ev.event === 'delta') {
-          pendingDelta += ev.text;
-          if (deltaRaf === null) {
-            deltaRaf = requestAnimationFrame(flushDelta);
-          }
-        } else if (ev.event === 'done') {
-          if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
-          flushDelta();
-          llmAnswer = ev.result;
-        } else if (ev.event === 'error') {
-          if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
-          flushDelta();
-          llmError = ev.message;
-        }
-      });
-      if (appDestroyed || seq !== llmStreamSeq) return;
-      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
-      flushDelta();
-      llmAnswer = ans;
-    } catch (e) {
-      if (!appDestroyed && seq === llmStreamSeq) {
-        llmError = String(e);
-      }
-    } finally {
-      if (deltaRaf !== null) cancelAnimationFrame(deltaRaf);
-      if (!appDestroyed && seq === llmStreamSeq) {
-        llmLoading = false;
-      }
-    }
-  }
-
-  async function handleGenerateLlmAnswer() {
-    if (!searchResults || searchResults.length === 0 || !query.trim()) return;
-    llmError = '';
-    const preview = await refreshLlmPreview();
-    if (preview?.requires_cloud_consent) {
-      cloudConsentModal = { provider: preview.provider, preview };
-      return;
-    }
-    await executeGenerateLlmAnswer();
-  }
-
-  async function confirmAndRunCloudConsent() {
-    const modal = cloudConsentModal;
-    if (!modal) return;
-    await api.acceptLlmCloudConsent(modal.provider);
-    if (settings) {
-      if (modal.provider === 'anthropic') {
-        settings = { ...settings, llm_consent_anthropic: true };
-      } else if (modal.provider === 'openai') {
-        settings = { ...settings, llm_consent_openai: true };
-      } else if (modal.provider === 'gemini') {
-        settings = { ...settings, llm_consent_gemini: true };
-      }
-    }
-    cloudConsentModal = null;
-    await refreshLlmPreview();
-    await executeGenerateLlmAnswer();
-  }
-
   async function handleSearch(q: string) {
     const seq = ++searchReqSeq;
-    llmAnswer = null;
-    llmStreamText = '';
-    llmError = '';
-    llmPreview = null;
-    cloudConsentModal = null;
+    llm.reset();
     if (notesScopeActive) {
       await runNotesSearch(q);
       return;
@@ -1750,7 +1300,12 @@
       return;
     }
     activeLeftView = 'library';
-    const contentFilter = buildActiveContentFilter();
+    const contentFilter = buildActiveContentFilter(
+      metaFilter,
+      activeWorkCategory,
+      statementsOnly,
+      statementKindGroup
+    );
     const resp = await api.searchContentHybrid(
       trimmed,
       contentFilter.root_ids ?? undefined,
@@ -1763,15 +1318,12 @@
     committedContentQuery = trimmed;
     searchResults = resp.results;
     searchStats = resp.stats;
-    await refreshLlmPreview();
+    await llm.refreshPreview();
   }
 
   async function handleSearchModeChange(mode: 'content' | 'metadata') {
     searchMode = mode;
-    llmAnswer = null;
-    llmError = '';
-    llmPreview = null;
-    cloudConsentModal = null;
+    llm.reset();
     if (mode === 'metadata') {
       searchResults = null;
       searchStats = null;
@@ -2067,13 +1619,13 @@
   async function handleSaveSettings(next: UiSettingsPayload) {
     settings = next;
     await api.saveUiSettings(next);
-    await Promise.all([refreshLlmPreview(), refreshEmbedProgress()]);
+    await Promise.all([llm.refreshPreview(), refreshEmbedProgress()]);
   }
 
   async function handleToggleRoot(rootId: string, enabled: boolean) {
     await api.toggleSourceRoot(rootId, enabled);
     await refreshLibrary();
-    await refreshLlmPreview();
+    await llm.refreshPreview();
   }
 
   async function handleRebindRoot(rootId: string) {
@@ -2098,14 +1650,17 @@
         'success'
       );
     } catch (e) {
-      pushToast(`Errore ricollegamento cartella: ${String(e)}`, 'error');
+      pushToast(
+        `${lang === 'en' ? 'Folder relink error' : 'Errore ricollegamento cartella'}: ${String(e)}`,
+        'error'
+      );
     }
   }
 
   async function handleSetRootCloudExclusion(rootId: string, excluded: boolean) {
     await api.setRootCloudExclusion(rootId, excluded);
     await refreshLibrary();
-    await refreshLlmPreview();
+    await llm.refreshPreview();
   }
 
   async function handleDeleteRoot(rootId: string) {
@@ -2117,124 +1672,8 @@
       } else {
         searchResults = null;
         searchStats = null;
-        llmAnswer = null;
-        llmPreview = null;
-        llmError = '';
+        llm.reset();
       }
-    }
-  }
-
-  function formatBackupSuccessMsg(rep: BackupReport, created: boolean): string {
-    const sizeText =
-      rep.total_bytes >= 1024 * 1024
-        ? `${(rep.total_bytes / (1024 * 1024)).toFixed(1)} MB`
-        : `${Math.max(1, Math.round(rep.total_bytes / 1024))} KB`;
-    if (lang === 'en') {
-      return `${created ? 'Backup created' : 'Backup updated'} (${rep.files_count} files, ${sizeText}) at ${rep.archive_path}`;
-    }
-    return `${created ? 'Backup creato' : 'Backup aggiornato'} (${rep.files_count} file, ${sizeText}) in ${rep.archive_path}`;
-  }
-
-  async function runBackupAction(action: () => Promise<void>) {
-    backupBusy = true;
-    backupError = '';
-    try {
-      await action();
-    } catch (e) {
-      const msg = String(e);
-      backupError = msg;
-      pushToast(msg, 'error');
-    } finally {
-      backupBusy = false;
-    }
-  }
-
-  async function pickBackupSavePath(): Promise<string | null> {
-    const filters = [{ name: 'Papero Backup', extensions: ['papero-backup'] }];
-    const preferred = settings?.backup_path?.trim();
-    if (preferred) {
-      try {
-        return await saveFileDialog({ defaultPath: preferred, filters });
-      } catch {
-        // Fallback to default filename if stored backup path parent no longer exists
-      }
-    }
-    return await saveFileDialog({
-      defaultPath: 'papero-library.papero-backup',
-      filters,
-    });
-  }
-
-  async function handleCreateBackup() {
-    if (backupBusy || backupDialogOpen) return;
-    backupError = '';
-    backupDialogOpen = true;
-    let outPath: string | null = null;
-    try {
-      outPath = await pickBackupSavePath();
-    } catch (e) {
-      const msg = String(e);
-      backupError = msg;
-      pushToast(msg, 'error');
-      return;
-    } finally {
-      backupDialogOpen = false;
-    }
-    if (!outPath) return;
-    await runBackupAction(async () => {
-      const rep = await api.createBackup(outPath);
-      settings = await api.getUiSettings();
-      const msg = formatBackupSuccessMsg(rep, true);
-      backupNotice = msg;
-      pushToast(msg, 'success');
-    });
-  }
-
-  async function handleUpdateBackupNow() {
-    if (backupBusy || backupDialogOpen) return;
-    await runBackupAction(async () => {
-      const rep = await api.updateBackupNow();
-      settings = await api.getUiSettings();
-      const msg = formatBackupSuccessMsg(rep, false);
-      backupNotice = msg;
-      pushToast(msg, 'success');
-    });
-  }
-
-  async function handleRestoreBackup() {
-    if (backupBusy || backupDialogOpen) return;
-    backupError = '';
-    backupDialogOpen = true;
-    let selected: string | string[] | null = null;
-    try {
-      selected = await openFileDialog({
-        multiple: false,
-        filters: [{ name: 'Papero Backup', extensions: ['papero-backup'] }],
-      });
-    } catch (e) {
-      const msg = String(e);
-      backupError = msg;
-      pushToast(msg, 'error');
-      return;
-    } finally {
-      backupDialogOpen = false;
-    }
-    if (typeof selected !== 'string' || !selected) return;
-    backupBusy = true;
-    backupError = '';
-    try {
-      const rep = await api.restoreBackup(selected);
-      const msg =
-        lang === 'en'
-          ? `Backup verified (${rep.files_restored} files). Restarting Papero to complete restore…`
-          : `Backup verificato (${rep.files_restored} file). Riavvio di Papero per completare il ripristino…`;
-      backupNotice = msg;
-      pushToast(msg, 'success');
-    } catch (e) {
-      const msg = String(e);
-      backupError = msg;
-      pushToast(msg, 'error');
-      backupBusy = false;
     }
   }
 
@@ -2263,9 +1702,9 @@
       if (commandPaletteOpen) commandPaletteOpen = false;
       else if (citationGraphModal) citationGraphModal = null;
       else if (classicsModalOpen) classicsModalOpen = false;
-      else if (collectionBibModal) collectionBibModal = null;
+      else if (collectionBib.modal) collectionBib.close();
       else if (pendingDocSwitch) pendingDocSwitch = null;
-      else if (cloudConsentModal) cloudConsentModal = null;
+      else if (llm.cloudConsentModal) llm.dismissCloudConsent();
       else if (contextTarget) contextTarget = null;
       else if (settingsOpen) settingsOpen = false;
       else if (wizardOpen) wizardOpen = false;
@@ -2363,67 +1802,7 @@
         : d;
     allDocuments = allDocuments.map(patchDoc);
     documents = documents.map(patchDoc);
-    void Promise.all([refreshDocuments(true), refreshTaxonomy(), refreshLlmPreview()]);
-  }
-
-  const SOURCE_SHORT_NAMES: Record<string, string> = {
-    mrlookup: 'MRLookup',
-    zbmath: 'zbMATH',
-    crossref: 'Crossref',
-    dblp: 'DBLP',
-    openalex: 'OpenAlex',
-    inspirehep: 'INSPIRE',
-    arxiv: 'arXiv',
-    datacite: 'DataCite',
-    semanticscholar: 'S2',
-    europepmc: 'Europe PMC',
-    harvard: 'Harvard',
-    loc: 'LoC',
-    googlebooks: 'Google Books',
-    openlibrary: 'Open Library',
-  };
-
-  function formatActivePriorityChain(cfg: UiSettingsPayload | null): string {
-    const order =
-      cfg?.metadata_source_priority && cfg.metadata_source_priority.length > 0
-        ? cfg.metadata_source_priority
-        : [
-            'mrlookup',
-            'zbmath',
-            'crossref',
-            'dblp',
-            'openalex',
-            'inspirehep',
-            'arxiv',
-            'datacite',
-            'semanticscholar',
-            'europepmc',
-            'harvard',
-            'loc',
-            'googlebooks',
-            'openlibrary',
-          ];
-    const active = order.filter((id) => {
-      if (!cfg) return true;
-      if (id === 'mrlookup') return cfg.mrlookup_enabled_single;
-      if (id === 'zbmath') return cfg.zbmath_enabled;
-      if (id === 'crossref') return cfg.crossref_enabled;
-      if (id === 'dblp') return cfg.dblp_enabled;
-      if (id === 'openalex') return cfg.openalex_enabled;
-      if (id === 'inspirehep') return cfg.inspirehep_enabled;
-      if (id === 'arxiv') return cfg.arxiv_enabled;
-      if (id === 'datacite') return cfg.datacite_enabled;
-      if (id === 'semanticscholar') return cfg.semanticscholar_enabled;
-      if (id === 'europepmc') return cfg.europepmc_enabled;
-      if (id === 'harvard') return cfg.harvard_enabled;
-      if (id === 'loc') return cfg.loc_enabled;
-      if (id === 'googlebooks') return cfg.googlebooks_enabled;
-      if (id === 'openlibrary') return cfg.openlibrary_enabled;
-      return false;
-    });
-    const labels = active.map((id) => SOURCE_SHORT_NAMES[id] ?? id);
-    if (labels.length <= 5) return labels.join(' → ');
-    return `${labels.slice(0, 5).join(' → ')} → …`;
+    void Promise.all([refreshDocuments(true), refreshTaxonomy(), llm.refreshPreview()]);
   }
 
   async function handleSaveAndFetchDocMetadata(
@@ -2481,7 +1860,7 @@
             ? 'No match found for the entered fields. Try adding or refining Title/Author.'
             : 'Nessuna corrispondenza trovata con i campi inseriti. Prova ad aggiungere o precisare Titolo/Autore.';
       }
-      void Promise.all([refreshDocuments(true), refreshTaxonomy(), refreshLlmPreview()]);
+      void Promise.all([refreshDocuments(true), refreshTaxonomy(), llm.refreshPreview()]);
       return outcome;
     } catch (e) {
       if (reqSeq === singleFetchSeq) {
@@ -2612,7 +1991,10 @@
         );
       }
     } catch (e) {
-      pushToast(`Errore scansione metadati: ${e}`, 'error');
+      pushToast(
+        `${lang === 'en' ? 'Metadata scan error' : 'Errore scansione metadati'}: ${e}`,
+        'error'
+      );
     } finally {
       fetchingBulkMeta = false;
       bulkMetaProgress = null;
@@ -2795,10 +2177,6 @@
       {unresolvedMetaCount}
       {fetchingBulkMeta}
       {roots}
-      {settings}
-      {mlStatus}
-      {mlDownloadProgress}
-      {presets}
       inspectorOpen={layout.inspectorOpen}
       {notesScopeActive}
       hasNotes={totalAnnotationsCount > 0}
@@ -2845,10 +2223,6 @@
       onExportBibtex={handleExportBibtex}
       onExportCsv={handleExportCsv}
       onImportMetadata={handleImportMetadata}
-      onSaveSettings={handleSaveSettings}
-      onRefreshMlStatus={refreshMlStatus}
-      onDownloadMlProfile={handleDownloadMlProfile}
-      onUnloadMlModels={handleUnloadMlModels}
       onOpenSettings={() => {
         settingsInitialTab = null;
         settingsOpen = true;
@@ -2936,8 +2310,8 @@
             onRenameCollection={handleRenameCollection}
             onDeleteCollection={handleDeleteCollection}
             onReorderCollections={handleReorderCollections}
-            onConfigureCollectionBibSync={handleConfigureCollectionBibSync}
-            onSyncCollectionBibNow={handleSyncCollectionBibNow}
+            onConfigureCollectionBibSync={collectionBib.open}
+            onSyncCollectionBibNow={collectionBib.syncNow}
             onOpenCollectionGraph={(col) => (citationGraphModal = { mode: 'collection', collection: col })}
             onOpenCatalogGraph={() => (citationGraphModal = { mode: 'catalog' })}
             onSaveCurrentView={handleSaveCurrentView}
@@ -2973,129 +2347,84 @@
               <span class="rail-vert-label">{tr(lang, 'catalogHeader')}</span>
             </button>
           {:else}
-            <section class="left-pane" style="width: {layout.catalogWidth}px;">
-              {#if notesScopeActive}
-                <NotesSearchResults
-                  {lang}
-                  {query}
-                  hits={notesHits}
-                  loading={notesLoading}
-                  onOpenHit={handleOpenNoteHit}
-                  onExitNotesScope={() => handleToggleNotesScope(false)}
-                />
-              {:else if activeLeftView === 'duplicates'}
-                {#await import('./lib/components/DuplicatesView.svelte') then { default: DuplicatesViewComp }}
-                  <DuplicatesViewComp
-                    {lang}
-                    groups={duplicateGroups}
-                    {scanningDedup}
-                    onRunDedup={handleRunDedup}
-                    onMerge={handleMergeDuplicates}
-                    onResolve={handleResolveDuplicate}
-                    onOpenSideBySide={handleOpenSideBySide}
-                    onOpenMember={(m) => {
-                      requestSelectDocument(m.document_id, () => {
-                        openInViewer(m.file_id, m.title, m.format, 1);
-                      });
-                    }}
-                    onRevealFile={(fid) => void runRevealFileInFolder(fid)}
-                  />
-                {/await}
-              {:else if displayedSearchResults !== null}
-                <ContentResults
-                  {lang}
-                  query={committedContentQuery || query}
-                  results={displayedSearchResults}
-                  {searchStats}
-                  workCategory={activeWorkCategory}
-                  {statementsOnly}
-                  {statementKindGroup}
-                  activeFilterChips={activeContentFilterChips}
-                  authorFilter={metaFilter.author ?? ''}
-                  yearFromFilter={metaFilter.year_from ?? null}
-                  yearToFilter={metaFilter.year_to ?? null}
-                  onChangeWorkCategory={handleWorkCategoryChange}
-                  onToggleStatementsOnly={handleToggleStatementsOnly}
-                  onChangeStatementKindGroup={handleChangeStatementKindGroup}
-                  onChangeContentMetaFilters={(patch) => applySidebarFilter(patch)}
-                  onClearContentFilters={clearSidebarFilters}
-                  llmProvider={settings?.llm_provider ?? 'disabled'}
-                  {llmPreview}
-                  {llmAnswer}
-                  {llmStreamText}
-                  {llmLoading}
-                  {llmError}
-                  onGenerateAnswer={handleGenerateLlmAnswer}
-                  onOpenCitation={handleOpenCitation}
-                  onOpenDocTopMatch={(doc) => {
-                    const first = doc.passages[0];
-                    if (first) handleOpenPassage(doc, first);
-                  }}
-                  onOpenPassage={handleOpenPassage}
-                  onContextMenu={(e, doc, pageOrd) => {
-                    contextTarget = {
-                      x: e.clientX,
-                      y: e.clientY,
-                      documentId: doc.document_id,
-                      fileId: doc.file_id,
-                      format: doc.format,
-                      isAvailable: doc.is_available,
-                      pageOrd,
-                    };
-                  }}
-                />
-              {:else}
-                <DocumentList
-                  {lang}
-                  {documents}
-                  {selectedDocId}
-                  {selectedDocIds}
-                  {collections}
-                  listFontSize={settings?.list_font_size ?? 'normal'}
-                  workCategory={activeWorkCategory}
-                  verifiedFilter={activeVerifiedFilter}
-                  unverifiedCount={unverifiedDocsCount}
-                  sortBy={activeSortBy}
-                  sortDir={activeSortDir}
-                  onChangeWorkCategory={handleWorkCategoryChange}
-                  onChangeVerifiedFilter={handleVerifiedFilterChange}
-                  onChangeSortBy={handleSortByChange}
-                  onToggleSortDir={handleToggleSortDir}
-                  onToggleVerified={(docId, verified) =>
-                    handleToggleDocVerified(docId, verified, false)}
-                  onToggleStarred={handleToggleStarred}
-                  onSelectDoc={(doc) => {
-                    requestSelectDocument(doc.document_id);
-                  }}
-                  onChangeSelectedDocIds={(ids) => (selectedDocIds = ids)}
-                  onOpenDoc={(doc) => {
-                    requestSelectDocument(doc.document_id, () => {
-                      openInViewer(doc.file_id, doc.title, doc.format, 1);
-                    });
-                  }}
-                  onConfirmMsc={handleConfirmMsc}
-                  onRejectMsc={handleRejectMsc}
-                  onBatchAddTag={handleBatchAddTag}
-                  onBatchRemoveTag={handleBatchRemoveTag}
-                  onBatchSetVerified={handleBatchSetVerified}
-                  onBatchAddToCollection={handleBatchAddToCollection}
-                  onBatchExportBibtex={handleBatchExportBibtex}
-                  onBatchExportCsv={handleBatchExportCsv}
-                  onBatchEnqueueOcr={handleBatchEnqueueOcr}
-                  onContextMenu={(e, doc) => {
-                    contextTarget = {
-                      x: e.clientX,
-                      y: e.clientY,
-                      documentId: doc.document_id,
-                      fileId: doc.file_id,
-                      format: doc.format,
-                      isAvailable: doc.is_available,
-                      pageOrd: 1,
-                    };
-                  }}
-                />
-              {/if}
-            </section>
+            <CatalogPane
+              {lang}
+              width={layout.catalogWidth}
+              {notesScopeActive}
+              {activeLeftView}
+              {query}
+              {committedContentQuery}
+              {notesHits}
+              {notesLoading}
+              {duplicateGroups}
+              {scanningDedup}
+              {displayedSearchResults}
+              {searchStats}
+              workCategory={activeWorkCategory}
+              {statementsOnly}
+              {statementKindGroup}
+              activeFilterChips={activeContentFilterChips}
+              {metaFilter}
+              llmProvider={settings?.llm_provider ?? 'disabled'}
+              llmPreview={llm.preview}
+              llmAnswer={llm.answer}
+              llmStreamText={llm.streamText}
+              llmLoading={llm.loading}
+              llmError={llm.error}
+              {documents}
+              {selectedDocId}
+              {selectedDocIds}
+              {collections}
+              listFontSize={settings?.list_font_size ?? 'normal'}
+              verifiedFilter={activeVerifiedFilter}
+              unverifiedCount={unverifiedDocsCount}
+              sortBy={activeSortBy}
+              sortDir={activeSortDir}
+              onOpenNoteHit={handleOpenNoteHit}
+              onExitNotesScope={() => handleToggleNotesScope(false)}
+              onRunDedup={handleRunDedup}
+              onMergeDuplicates={handleMergeDuplicates}
+              onResolveDuplicate={handleResolveDuplicate}
+              onOpenSideBySide={handleOpenSideBySide}
+              onOpenDuplicateMember={(m) => {
+                requestSelectDocument(m.document_id, () => {
+                  openInViewer(m.file_id, m.title, m.format, 1);
+                });
+              }}
+              onRevealFile={(fid) => void runRevealFileInFolder(fid)}
+              onChangeWorkCategory={handleWorkCategoryChange}
+              onToggleStatementsOnly={handleToggleStatementsOnly}
+              onChangeStatementKindGroup={handleChangeStatementKindGroup}
+              onChangeContentMetaFilters={(patch) => applySidebarFilter(patch)}
+              onClearContentFilters={clearSidebarFilters}
+              onGenerateLlmAnswer={llm.generateAnswer}
+              onOpenCitation={handleOpenCitation}
+              onOpenPassage={handleOpenPassage}
+              onChangeVerifiedFilter={handleVerifiedFilterChange}
+              onChangeSortBy={handleSortByChange}
+              onToggleSortDir={handleToggleSortDir}
+              onToggleVerified={(docId, verified) =>
+                handleToggleDocVerified(docId, verified, false)}
+              onToggleStarred={handleToggleStarred}
+              onSetReadingStatus={handleSetReadingStatus}
+              onSelectDoc={(doc) => requestSelectDocument(doc.document_id)}
+              onChangeSelectedDocIds={(ids) => (selectedDocIds = ids)}
+              onOpenDoc={(doc) => {
+                requestSelectDocument(doc.document_id, () => {
+                  openInViewer(doc.file_id, doc.title, doc.format, 1);
+                });
+              }}
+              onConfirmMsc={handleConfirmMsc}
+              onRejectMsc={handleRejectMsc}
+              onBatchAddTag={handleBatchAddTag}
+              onBatchRemoveTag={handleBatchRemoveTag}
+              onBatchSetVerified={handleBatchSetVerified}
+              onBatchAddToCollection={handleBatchAddToCollection}
+              onBatchExportBibtex={handleBatchExportBibtex}
+              onBatchExportCsv={handleBatchExportCsv}
+              onBatchEnqueueOcr={handleBatchEnqueueOcr}
+              onOpenContextMenu={(target) => (contextTarget = target)}
+            />
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="pane-resizer"
@@ -3114,6 +2443,7 @@
             focusedPane={viewerTabs.focusedPane}
             zenMode={layout.zenMode}
             llmProvider={settings?.llm_provider ?? 'disabled'}
+            savedSessions={viewerTabs.savedSessions}
             onSelectTab={(id) => viewerTabs.selectTab(id)}
             onCloseTab={(id) => {
               viewerTabs.closeTab(id);
@@ -3126,6 +2456,55 @@
             onFocusPane={(pane) => (viewerTabs.focusedPane = pane)}
             onToggleZen={handleToggleZenMode}
             onSelectMatchIndex={handleSelectMatchIndex}
+            onTabPageChange={(tabId, pg) => viewerTabs.recordTabPage(tabId, pg)}
+            onSaveSession={(name) => {
+              const saved = viewerTabs.saveCurrentSession(name);
+              if (saved) {
+                pushToast(
+                  lang === 'en'
+                    ? `Saved reading session "${saved.name}" (${saved.tabs.length} tabs)`
+                    : `Sessione di lavoro «${saved.name}» salvata (${saved.tabs.length} schede)`,
+                  'success'
+                );
+              }
+            }}
+            onLoadSession={(id) => {
+              const rep = viewerTabs.loadSavedSession(id, catalogStats.byFileId);
+              if (rep) {
+                if (rep.loaded === 0) {
+                  pushToast(
+                    lang === 'en'
+                      ? 'No files from this saved session exist in the current library.'
+                      : 'Nessun file di questa sessione è presente nella libreria attuale.',
+                    'warn'
+                  );
+                } else if (rep.skipped > 0) {
+                  pushToast(
+                    lang === 'en'
+                      ? `Restored ${rep.loaded} tabs (${rep.skipped} removed files skipped).`
+                      : `Ripristinate ${rep.loaded} schede (${rep.skipped} file rimossi saltati).`,
+                    'info'
+                  );
+                }
+              }
+            }}
+            onOverwriteSession={(id) => {
+              if (viewerTabs.overwriteSavedSession(id)) {
+                pushToast(
+                  lang === 'en' ? 'Reading session updated.' : 'Sessione di lavoro aggiornata.',
+                  'success'
+                );
+              }
+            }}
+            onRenameSession={(id, name) => viewerTabs.renameSavedSession(id, name)}
+            onDeleteSession={(id) => {
+              if (viewerTabs.deleteSavedSession(id)) {
+                pushToast(
+                  lang === 'en' ? 'Reading session deleted.' : 'Sessione di lavoro eliminata.',
+                  'info'
+                );
+              }
+            }}
             onOpenExternal={(fid, page) => void runOpenFileExternal(fid, page, null)}
             onOpenLibraryDoc={handleOpenLibraryDocFromCite}
             onConsentAccepted={(prov) => {
@@ -3283,75 +2662,17 @@
       {/await}
     {/if}
 
-    {#if collectionBibModal}
-      <div
-        class="consent-backdrop"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Sincronizzazione .bib collezione"
-      >
-        <div class="consent-dialog">
-          <h3>
-            {lang === 'en'
-              ? `Dedicated .bib file — ${collectionBibModal.name}`
-              : `File .bib dedicato — ${collectionBibModal.name}`}
-          </h3>
-          <p>
-            {lang === 'en'
-              ? 'Papero keeps this external .bib file automatically synced whenever you add/remove documents from this collection or edit their metadata (strictly outside source folders).'
-              : 'Papero mantiene sincronizzato automaticamente questo file .bib esterno ogni volta che aggiungi/rimuovi documenti da questa collezione o modifichi i loro metadati (sempre fuori dalle cartelle sorgente).'}
-          </p>
-          {#if collectionBibModal.bib_sync_enabled && collectionBibModal.bib_sync_path}
-            <p class="consent-excl" style="word-break: break-all;">
-              {collectionBibModal.bib_sync_path}
-            </p>
-          {:else}
-            <p class="consent-note">
-              {lang === 'en'
-                ? 'No .bib file linked to this collection yet.'
-                : 'Nessun file .bib ancora associato a questa collezione.'}
-            </p>
-          {/if}
-          {#if collectionBibErr}
-            <div class="consent-warn">{collectionBibErr}</div>
-          {/if}
-          <div class="consent-actions">
-            {#if collectionBibModal.bib_sync_enabled && collectionBibModal.bib_sync_path}
-              <button
-                type="button"
-                disabled={collectionBibBusy}
-                onclick={handleUnlinkCollectionBib}
-              >
-                {lang === 'en' ? 'Unlink' : 'Scollega'}
-              </button>
-              <button
-                type="button"
-                disabled={collectionBibBusy}
-                onclick={() => collectionBibModal && handleSyncCollectionBibNow(collectionBibModal)}
-              >
-                {lang === 'en' ? 'Sync now' : 'Sincronizza ora'}
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="primary"
-              disabled={collectionBibBusy}
-              onclick={handleChooseCollectionBibPath}
-            >
-              {collectionBibModal.bib_sync_path
-                ? lang === 'en'
-                  ? 'Change .bib file…'
-                  : 'Cambia file .bib…'
-                : lang === 'en'
-                  ? 'Create / Choose .bib file…'
-                  : 'Crea / Scegli file .bib…'}
-            </button>
-            <button type="button" onclick={() => (collectionBibModal = null)}>
-              {tr(lang, 'close')}
-            </button>
-          </div>
-        </div>
-      </div>
+    {#if collectionBib.modal}
+      <CollectionBibModal
+        {lang}
+        collection={collectionBib.modal}
+        busy={collectionBib.busy}
+        error={collectionBib.error}
+        onUnlink={collectionBib.unlink}
+        onSyncNow={collectionBib.syncNow}
+        onChoosePath={collectionBib.choosePath}
+        onClose={collectionBib.close}
+      />
     {/if}
 
     {#if settings}
@@ -3364,10 +2685,10 @@
             {mlStatus}
             {mlDownloadProgress}
             onAddFolder={handleAddFolder}
-            onRestoreBackup={handleRestoreBackup}
-            {backupBusy}
-            {backupNotice}
-            {backupError}
+            onRestoreBackup={backup.restoreBackup}
+            backupBusy={backup.busy}
+            backupNotice={backup.notice}
+            backupError={backup.error}
             onDownloadMlProfile={handleDownloadMlProfile}
             onSaveSettings={handleSaveSettings}
             onCompleteAndScan={async () => {
@@ -3401,12 +2722,12 @@
             onRefreshMlStatus={refreshMlStatus}
             onRefreshOcrStatus={refreshOcrStatus}
             onRunPendingOcr={handleRunPendingOcr}
-            {backupBusy}
-            {backupNotice}
-            {backupError}
-            onCreateBackup={handleCreateBackup}
-            onUpdateBackupNow={handleUpdateBackupNow}
-            onRestoreBackup={handleRestoreBackup}
+            backupBusy={backup.busy}
+            backupNotice={backup.notice}
+            backupError={backup.error}
+            onCreateBackup={backup.createBackup}
+            onUpdateBackupNow={backup.updateBackupNow}
+            onRestoreBackup={backup.restoreBackup}
             onLaunchWizard={() => {
               settingsOpen = false;
               settingsInitialTab = null;
@@ -3422,91 +2743,16 @@
         {/await}
       {/if}
 
-      {#if cloudConsentModal}
-        <div
-          class="consent-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lang === 'en' ? 'Cloud LLM Privacy Confirmation' : 'Conferma Privacy Invio LLM Cloud'}
-        >
-          <div class="consent-dialog">
-            <h3>
-              {lang === 'en'
-                ? `First transmission to ${cloudConsentModal.provider.toUpperCase()}`
-                : `Primo invio verso ${cloudConsentModal.provider.toUpperCase()}`}
-            </h3>
-            <p>
-              {lang === 'en'
-                ? `Papero is about to send ONLY your search query and ${cloudConsentModal.preview.passages_included} retrieved passage snippet(s) (~${cloudConsentModal.preview.estimated_input_tokens} estimated input tokens) to ${cloudConsentModal.provider} (model: ${cloudConsentModal.preview.model ?? '-'}). Full PDF/DjVu files are NEVER uploaded.`
-                : `Papero sta per inviare ESCLUSIVAMENTE la tua query e ${cloudConsentModal.preview.passages_included} passaggi estratti (~${cloudConsentModal.preview.estimated_input_tokens} token stimati) a ${cloudConsentModal.provider} (modello: ${cloudConsentModal.preview.model ?? '-'}). I file PDF/DjVu interi NON vengono mai inviati.`}
-            </p>
-            {#if cloudConsentModal.preview.passages_excluded_cloud > 0}
-              <p class="consent-excl">
-                {lang === 'en'
-                  ? `${cloudConsentModal.preview.passages_excluded_cloud} passage(s) from excluded documents/folders were removed before transmission.`
-                  : `${cloudConsentModal.preview.passages_excluded_cloud} passaggi provenienti da documenti o cartelle esclusi sono già stati rimossi prima dell'invio.`}
-              </p>
-            {/if}
-            {#if cloudConsentModal.provider === 'gemini'}
-              <div class="consent-warn">
-                <strong>
-                  {lang === 'en'
-                    ? 'Important Google Gemini Free Tier Notice:'
-                    : 'Avviso importante per Google Gemini (Piano Gratuito):'}
-                </strong>
-                {lang === 'en'
-                  ? ' Under Google Gemini API Unpaid/Free Tier terms, submitted prompts and outputs may be reviewed and used to improve Google products. On a Paid billing project, API inputs are not used for model training.'
-                  : ' Nel piano gratuito (Unpaid) della Gemini API, prompt e risposte possono essere revisionati e usati da Google per migliorare i prodotti. Nei progetti con fatturazione attiva (Paid Tier) gli input API non vengono usati per addestramento.'}
-              </div>
-            {:else}
-              <p class="consent-note">
-                {lang === 'en'
-                  ? 'Under commercial API terms, inputs sent via API are not used to train models by default (unlike consumer web plans).'
-                  : 'Secondo le policy API commerciali, gli input inviati tramite API non vengono usati per addestramento per impostazione predefinita.'}
-              </p>
-            {/if}
-            <div class="consent-actions">
-              <button type="button" onclick={() => (cloudConsentModal = null)}>
-                {lang === 'en' ? 'Cancel' : 'Annulla'}
-              </button>
-              <button type="button" class="primary" onclick={confirmAndRunCloudConsent}>
-                {lang === 'en' ? 'I understand, send query' : 'Ho capito, invia ora'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {#if llm.cloudConsentModal}
+        <CloudConsentModal
+          {lang}
+          modal={llm.cloudConsentModal}
+          onCancel={llm.dismissCloudConsent}
+          onConfirm={llm.confirmCloudConsent}
+        />
       {/if}
       {#if pendingDocSwitch}
-        <div
-          class="consent-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lang === 'en' ? 'Unsaved Metadata Changes' : 'Modifiche Metadati Non Salvate'}
-        >
-          <div class="consent-dialog">
-            <h3>
-              {lang === 'en'
-                ? 'Unsaved changes in the Metadata Inspector'
-                : 'Modifiche non salvate nell’Ispettore Metadati'}
-            </h3>
-            <p>
-              {lang === 'en'
-                ? 'You have unsaved edits on the current document. Save them before switching, or discard them?'
-                : 'Ci sono modifiche non ancora salvate sul documento corrente. Vuoi salvarle prima di cambiare documento o scartarle?'}
-            </p>
-            <div class="consent-actions">
-              <button type="button" onclick={() => resolvePendingDocSwitch('cancel')}>
-                {lang === 'en' ? 'Cancel' : 'Annulla'}
-              </button>
-              <button type="button" onclick={() => resolvePendingDocSwitch('discard')}>
-                {lang === 'en' ? 'Discard changes' : 'Scarta modifiche'}
-              </button>
-              <button type="button" class="primary" onclick={() => resolvePendingDocSwitch('save')}>
-                {lang === 'en' ? 'Save & switch' : 'Salva e cambia'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <UnsavedMetadataModal {lang} onResolve={resolvePendingDocSwitch} />
       {/if}
     {/if}
 
@@ -3538,7 +2784,12 @@
       />
     {/if}
 
-    <ToastStack {toasts} onDismiss={dismissToast} onHoverChange={setToastHover} />
+    <ToastStack
+      {lang}
+      toasts={toastState.items}
+      onDismiss={toastState.dismiss}
+      onHoverChange={toastState.setHover}
+    />
   </div>
 {/if}
 
@@ -3574,12 +2825,6 @@
     flex: 1;
     min-width: 0;
     display: flex;
-    overflow: hidden;
-  }
-  .left-pane {
-    flex-shrink: 0;
-    max-width: 55vw;
-    background: var(--bg-panel);
     overflow: hidden;
   }
   .center-pane {
@@ -3632,60 +2877,6 @@
     font-size: 10.5px;
     letter-spacing: 0.04em;
     text-transform: uppercase;
-  }
-  .consent-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(15, 23, 42, 0.58);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 70;
-    padding: 16px;
-  }
-  .consent-dialog {
-    width: min(520px, 100%);
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 16px 18px;
-    box-shadow: 0 20px 55px rgba(0, 0, 0, 0.38);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    font-size: 13px;
-  }
-  .consent-dialog h3 {
-    margin: 0;
-    font-size: 16px;
-  }
-  .consent-dialog p {
-    margin: 0;
-    line-height: 1.5;
-  }
-  .consent-excl {
-    font-size: 12px;
-    color: var(--accent);
-    font-weight: 600;
-  }
-  .consent-warn {
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--warn-soft);
-    border: 1px solid var(--warn-border);
-    color: var(--warn-text);
-    font-size: 12px;
-    line-height: 1.45;
-  }
-  .consent-note {
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-  .consent-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 4px;
   }
   .unreachable-banner {
     display: flex;

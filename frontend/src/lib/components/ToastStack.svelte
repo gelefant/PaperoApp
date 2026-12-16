@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Lang } from '../i18n';
   import Icon from './Icon.svelte';
 
   export interface ToastItem {
@@ -8,12 +9,13 @@
   }
 
   interface Props {
+    lang?: Lang;
     toasts: ToastItem[];
     onDismiss: (id: number) => void;
     onHoverChange?: (id: number, hovered: boolean) => void;
   }
 
-  let { toasts, onDismiss, onHoverChange }: Props = $props();
+  let { lang = 'it', toasts, onDismiss, onHoverChange }: Props = $props();
 
   function iconFor(kind: ToastItem['kind']) {
     switch (kind) {
@@ -45,7 +47,7 @@
         <button
           type="button"
           class="toast-close"
-          aria-label="Chiudi notifica"
+          aria-label={lang === 'en' ? 'Dismiss notification' : 'Chiudi notifica'}
           onclick={() => onDismiss(toast.id)}
         >
           <Icon name="x" size={12} />

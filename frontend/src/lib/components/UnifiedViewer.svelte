@@ -56,39 +56,48 @@
     extractExactTextUnderStrokes,
     findInkAnnotationsToMerge,
     hitTestStrokesForErase,
-    inkStrokeCssColor,
     nextInkStrokeId,
     renderInkPreviewDataUrl,
     resolveVisualNoteRect,
     simplifyStrokePoints,
     strokeToViewportSvgPath,
-    textNoteCssColor,
-    textNoteFontCssFamily,
     unionRects,
     viewportRectToCanonicalRect,
     viewportToCanonicalPoint,
   } from '../viewerInkUtils';
   import {
-    attachSelectableTextLayer,
-    fitDjvuTextLayerSpans,
     mergeCollinearClientRects,
     onTextSelectionDragEnd,
     wasTextSelectionDragJustEnded,
   } from '../textLayerSelection';
-  import MathMarkdown from './MathMarkdown.svelte';
   import ViewerAnnotationsPane from './ViewerAnnotationsPane.svelte';
   import ViewerAskPanel from './ViewerAskPanel.svelte';
   import ViewerInkToolbar from './ViewerInkToolbar.svelte';
   import ViewerSnipPopover from './ViewerSnipPopover.svelte';
   import ViewerStatementsPane from './ViewerStatementsPane.svelte';
+  import DjvuPageSurface from './viewer/DjvuPageSurface.svelte';
+  import PdfPageSurface from './viewer/PdfPageSurface.svelte';
+  import ViewerInkLayer from './viewer/ViewerInkLayer.svelte';
+  import ViewerLinkPreview from './viewer/ViewerLinkPreview.svelte';
+  import ViewerSelectionPopover from './viewer/ViewerSelectionPopover.svelte';
+  import ViewerToolbar from './viewer/ViewerToolbar.svelte';
+  import type {
+    ActiveTextBoxState,
+    InkSize,
+    InkTool,
+    LinkPreviewState,
+    PageColorMode,
+    SelectionPopoverState,
+    TextBoxTransformState,
+    TextCreateDragState,
+    ViewerSidebarMode,
+    ViewerZoomMode,
+  } from './viewer/viewerTypes';
 
-  const MAX_CANVAS_PIXELS = 16_777_216; // 16 MP cap prevents 80+ MB Retina BackingStore spikes
   const THUMB_ROW_HEIGHT = 176;
   const DJVU_IMG_CACHE_LIMIT = 28;
   const DJVU_SPANS_CACHE_LIMIT = 64;
   const COLOR_MODE_STORAGE_KEY = 'papero_viewer_color_mode';
-
-  type PageColorMode = 'normal' | 'sepia' | 'night';
 
   function loadSavedColorMode(): PageColorMode {
     try {
@@ -129,333 +138,9 @@
       out.set(raw);
       return out;
     }
-    throw new Error('Formato binario IPC non valido');
+    throw new Error('Invalid IPC binary payload');
   }
 
-  interface PdfInternalLink {
-    rect: NormalizedRect;
-    dest: unknown;
-  }
-
-  interface PdfPageParams {
-    pdfjsLib: PdfJsModule;
-    doc: PDFDocumentProxy;
-    fileId: number;
-    hasOcrText: boolean;
-    pageOrd: number;
-    scale: number;
-    rotation: number;
-    width: number;
-    height: number;
-    onInternalLink: (dest: unknown) => void;
-    onInternalLinkHover: (dest: unknown, anchorRect: DOMRect) => void;
-    onInternalLinkLeave: () => void;
-  }
-
-  function pdfPageAction(surfaceEl: HTMLDivElement, initial: PdfPageParams) {
-    let current = initial;
-    let activeTask: RenderTask | null = null;
-    let activeTextLayer: { cancel?: () => void } | null = null;
-    let renderedPage: PDFPageProxy | null = null;
-    let detachSelection: (() => void) | null = null;
-    let renderToken = 0;
-    let lastRenderedKey = '';
-
-    async function draw(params: PdfPageParams) {
-      const key = `${params.fileId}:${params.hasOcrText ? 1 : 0}:${params.pageOrd}:${params.scale.toFixed(4)}:${params.rotation}:${params.width}x${params.height}`;
-      if (key === lastRenderedKey) return;
-
-      const token = ++renderToken;
-      if (activeTextLayer) {
-        try {
-          activeTextLayer.cancel?.();
-        } catch {
-          // Ignore textLayer cancellation errors
-        }
-        activeTextLayer = null;
-      }
-      if (activeTask) {
-        const prev = activeTask;
-        activeTask = null;
-        try {
-          prev.cancel();
-          await prev.promise;
-        } catch {
-          // Ignore cancellation errors
-        }
-      }
-      if (token !== renderToken) return;
-
-      const canvas = surfaceEl.querySelector('canvas');
-      const textDiv = surfaceEl.querySelector('.textLayer') as HTMLDivElement | null;
-      const linkDiv = surfaceEl.querySelector('.linkLayer') as HTMLDivElement | null;
-      if (!canvas || !textDiv) return;
-
-      try {
-        const page = await params.doc.getPage(params.pageOrd);
-        if (token !== renderToken) {
-          page.cleanup();
-          return;
-        }
-        if (renderedPage && renderedPage !== page) {
-          renderedPage.cleanup();
-        }
-        renderedPage = page;
-
-        const baseDpr = window.devicePixelRatio || 1;
-        const effectiveRot = (page.rotate + params.rotation) % 360;
-        const viewport = page.getViewport({ scale: params.scale, rotation: effectiveRot });
-        const rawPixels =
-          Math.max(1, viewport.width * baseDpr) * Math.max(1, viewport.height * baseDpr);
-        const renderDpr =
-          rawPixels > MAX_CANVAS_PIXELS
-            ? baseDpr * Math.sqrt(MAX_CANVAS_PIXELS / rawPixels)
-            : baseDpr;
-
-        canvas.width = Math.max(1, Math.floor(viewport.width * renderDpr));
-        canvas.height = Math.max(1, Math.floor(viewport.height * renderDpr));
-        canvas.style.width = `${Math.floor(viewport.width)}px`;
-        canvas.style.height = `${Math.floor(viewport.height)}px`;
-
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-
-        const task = page.render({
-          canvasContext: ctx,
-          viewport,
-          transform: renderDpr !== 1 ? [renderDpr, 0, 0, renderDpr, 0, 0] : undefined,
-        });
-        activeTask = task;
-        await task.promise;
-        if (token !== renderToken) return;
-        activeTask = null;
-        lastRenderedKey = key;
-
-        // TextLayer (native PDF text layer, or cached SQLite OCR overlay on scanned PDFs)
-        try {
-          detachSelection?.();
-          detachSelection = null;
-          textDiv.textContent = '';
-          textDiv.removeAttribute('data-main-rotation');
-          textDiv.style.width = `${Math.floor(viewport.width)}px`;
-          textDiv.style.height = `${Math.floor(viewport.height)}px`;
-          textDiv.style.setProperty('--scale-factor', String(params.scale));
-          const textContent = await page.getTextContent();
-          if (token !== renderToken) return;
-          const hasNativeText =
-            Array.isArray(textContent.items) &&
-            textContent.items.some(
-              (it) => 'str' in it && typeof it.str === 'string' && it.str.trim().length > 0
-            );
-          if (hasNativeText) {
-            const textLayer = new params.pdfjsLib.TextLayer({
-              textContentSource: textContent,
-              container: textDiv,
-              viewport,
-            });
-            activeTextLayer = textLayer;
-            await textLayer.render();
-            if (token !== renderToken) return;
-            activeTextLayer = null;
-            detachSelection = attachSelectableTextLayer(textDiv);
-          } else if (params.hasOcrText) {
-            let ocrSpans = pdfOcrSpansCache.get(params.pageOrd);
-            if (ocrSpans === undefined) {
-              ocrSpans = await api
-                .getPageOcrSpans(params.fileId, params.pageOrd)
-                .catch(() => [] as ExtractedSpan[]);
-              if (token !== renderToken) return;
-              if (pdfOcrSpansCache.size > 200) {
-                const firstKey = pdfOcrSpansCache.keys().next().value;
-                if (firstKey !== undefined) pdfOcrSpansCache.delete(firstKey);
-              }
-              pdfOcrSpansCache.set(params.pageOrd, ocrSpans);
-            }
-            if (token !== renderToken) return;
-            if (ocrSpans.length > 0) {
-              const rot = ((params.rotation % 360) + 360) % 360;
-              const baseW = Math.floor(rot % 180 === 0 ? viewport.width : viewport.height);
-              const baseH = Math.floor(rot % 180 === 0 ? viewport.height : viewport.width);
-              textDiv.style.width = `${baseW}px`;
-              textDiv.style.height = `${baseH}px`;
-              if (rot !== 0) {
-                textDiv.setAttribute('data-main-rotation', String(rot));
-              }
-              const frag = document.createDocumentFragment();
-              for (const sp of ocrSpans) {
-                const el = document.createElement('span');
-                el.className = 'djvu-text-span';
-                el.style.left = `${sp.bbox.x * 100}%`;
-                el.style.top = `${sp.bbox.y * 100}%`;
-                el.dataset.wPct = String(sp.bbox.w * 100);
-                el.style.height = `${sp.bbox.h * 100}%`;
-                el.style.fontSize = `${Math.max(8, sp.bbox.h * baseH * 0.85)}px`;
-                el.textContent = sp.text;
-                frag.appendChild(el);
-              }
-              textDiv.appendChild(frag);
-              fitDjvuTextLayerSpans(textDiv);
-              detachSelection = attachSelectableTextLayer(textDiv);
-            }
-          }
-        } catch {
-          // Keep rendered canvas even if TextLayer encounters font quirks
-        }
-
-        // Lightweight internal-only PDF Link overlay (`\ref`, `\cite`, TOC jumps)
-        if (linkDiv) {
-          try {
-            linkDiv.textContent = '';
-            const anns = await page.getAnnotations({ intent: 'display' });
-            if (token !== renderToken) return;
-            const vpW = Math.max(1, viewport.width);
-            const vpH = Math.max(1, viewport.height);
-            const links: PdfInternalLink[] = [];
-            for (const a of anns) {
-              if (a?.subtype !== 'Link') continue;
-              // Internal links only (explicit dest or internal GoTo); never trigger external URLs
-              if (!a.dest || a.url || a.unsafeUrl) continue;
-              if (!Array.isArray(a.rect) || a.rect.length < 4) continue;
-              const vr = viewport.convertToViewportRectangle(a.rect);
-              const x1 = Math.min(vr[0], vr[2]);
-              const x2 = Math.max(vr[0], vr[2]);
-              const y1 = Math.min(vr[1], vr[3]);
-              const y2 = Math.max(vr[1], vr[3]);
-              if (x2 <= x1 || y2 <= y1) continue;
-              links.push({
-                dest: a.dest,
-                rect: {
-                  x: Math.max(0, Math.min(1, x1 / vpW)),
-                  y: Math.max(0, Math.min(1, y1 / vpH)),
-                  w: Math.max(0.004, Math.min(1, (x2 - x1) / vpW)),
-                  h: Math.max(0.004, Math.min(1, (y2 - y1) / vpH)),
-                },
-              });
-            }
-            for (const lnk of links) {
-              const btn = document.createElement('button');
-              btn.type = 'button';
-              btn.className = 'pdf-link-hotspot';
-              btn.title = 'Vai al riferimento interno';
-              btn.style.left = `${lnk.rect.x * 100}%`;
-              btn.style.top = `${lnk.rect.y * 100}%`;
-              btn.style.width = `${lnk.rect.w * 100}%`;
-              btn.style.height = `${lnk.rect.h * 100}%`;
-              btn.addEventListener('click', (ev) => {
-                ev.preventDefault();
-                ev.stopPropagation();
-                current.onInternalLinkLeave();
-                current.onInternalLink(lnk.dest);
-              });
-              btn.addEventListener('mouseenter', () => {
-                current.onInternalLinkHover(lnk.dest, btn.getBoundingClientRect());
-              });
-              btn.addEventListener('mouseleave', () => {
-                current.onInternalLinkLeave();
-              });
-              linkDiv.appendChild(btn);
-            }
-          } catch {
-            // Ignore malformed PDF link annotations
-          }
-        }
-      } catch (err) {
-        if (token === renderToken) {
-          activeTask = null;
-          const name = (err as { name?: string })?.name;
-          if (name !== 'RenderingCancelledException') {
-            console.warn(`PDF page ${params.pageOrd} render error:`, err);
-          }
-        }
-      }
-    }
-
-    void draw(current);
-
-    return {
-      update(next: PdfPageParams) {
-        current = next;
-        void draw(current);
-      },
-      destroy() {
-        renderToken++;
-        detachSelection?.();
-        detachSelection = null;
-        if (activeTextLayer) {
-          try {
-            activeTextLayer.cancel?.();
-          } catch {
-            // Ignore cancellation errors
-          }
-          activeTextLayer = null;
-        }
-        if (activeTask) {
-          try {
-            activeTask.cancel();
-          } catch {
-            // Ignore cancellation errors
-          }
-          activeTask = null;
-        }
-        const canvas = surfaceEl.querySelector('canvas');
-        if (canvas) {
-          canvas.width = 0;
-          canvas.height = 0;
-        }
-        const textDiv = surfaceEl.querySelector('.textLayer');
-        if (textDiv) {
-          textDiv.textContent = '';
-        }
-        const linkDiv = surfaceEl.querySelector('.linkLayer');
-        if (linkDiv) {
-          linkDiv.textContent = '';
-        }
-        if (renderedPage) {
-          try {
-            renderedPage.cleanup();
-          } catch {
-            // Ignore cleanup errors
-          }
-          renderedPage = null;
-        }
-      },
-    };
-  }
-
-  interface DjvuTextLayerParams {
-    spanCount: number;
-    width: number;
-    height: number;
-  }
-
-  function djvuTextLayerAction(node: HTMLDivElement, initial: DjvuTextLayerParams) {
-    let rafId: number | null = null;
-    const scheduleFit = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        fitDjvuTextLayerSpans(node);
-      });
-    };
-    const detach = attachSelectableTextLayer(node);
-    if (initial.spanCount > 0) {
-      scheduleFit();
-    }
-    return {
-      update(next: DjvuTextLayerParams) {
-        if (next.spanCount > 0 && next.width > 0 && next.height > 0) {
-          scheduleFit();
-        }
-      },
-      destroy() {
-        if (rafId !== null) {
-          cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        detach();
-      },
-    };
-  }
 
   interface Props {
     lang?: Lang;
@@ -473,6 +158,7 @@
     onConsentAccepted?: (provider: LlmProvider) => void;
     onAnnotationsChanged?: () => void;
     onStatusMessage?: (msg: string) => void;
+    onPageChange?: (pageOrd: number) => void;
   }
 
   let {
@@ -491,6 +177,7 @@
     onConsentAccepted,
     onAnnotationsChanged,
     onStatusMessage,
+    onPageChange,
   }: Props = $props();
 
   let info = $state.raw<FileViewerInfo | null>(null);
@@ -499,14 +186,14 @@
   let loadError = $state<string | null>(null);
   let loading = $state(true);
 
-  let zoomMode = $state<'fit-width' | 'fit-page' | 'custom'>('fit-width');
+  let zoomMode = $state<ViewerZoomMode>('fit-width');
   let customZoom = $state(1.0);
   let rotationDeg = $state(0);
   let spreadMode = $state(false);
   let colorMode = $state<PageColorMode>(loadSavedColorMode());
   let showViewPopover = $state(false);
 
-  let sidebarMode = $state<'none' | 'thumbnails' | 'outline' | 'annotations' | 'statements'>('none');
+  let sidebarMode = $state<ViewerSidebarMode>('none');
   let goToInput = $state('1');
   let currentPage = $state(1);
 
@@ -527,16 +214,7 @@
   let statements = $state.raw<FileStatementItem[]>([]);
   let statementsLoading = $state(false);
   let hideAnnotations = $state(false);
-  let selectionPopover = $state<{
-    pageOrd: number;
-    text: string;
-    rects: NormalizedRect[];
-    x: number;
-    y: number;
-    addingNote: boolean;
-    noteDraft: string;
-    noteColor: 'yellow' | 'green' | 'blue' | 'pink';
-  } | null>(null);
+  let selectionPopover = $state<SelectionPopoverState | null>(null);
 
   // Area Snip tool (⇧⌘S): visual formula/diagram/region capture + optional Vision LaTeX
   let snipMode = $state(false);
@@ -557,16 +235,12 @@
     y: number;
   } | null>(null);
 
-  // Handwritten Ink Notes & Resizable Visual On-Page Text Boxes tool (⇧⌘D)
-  type InkTool = 'pen' | 'highlighter' | 'text' | 'eraser';
-  type InkSize = 'thin' | 'medium' | 'thick';
   type InkHistoryAction = {
     kind: 'draw';
     pageOrd: number;
     stroke: InkStroke;
   };
   const INK_FLUSH_DELAY_MS = 900;
-  const TEXT_BOX_FONT_SIZES = [9, 10, 11, 12, 14, 16, 18, 22, 28, 36] as const;
 
   let inkMode = $state(false);
   let inkTool = $state<InkTool>('pen');
@@ -577,39 +251,9 @@
   let inkTouchScrolls = $state(true);
 
   let selectedTextBoxId = $state<number | null>(null);
-  let activeTextBox = $state<{
-    annotationId: number | null;
-    pageOrd: number;
-    canonicalRect: NormalizedRect;
-    draft: string;
-    color: InkColor;
-    fontFamily: TextNoteFontFamily;
-    fontSizePt: number;
-    saving?: boolean;
-  } | null>(null);
-  let textCreateDrag = $state<{
-    pageOrd: number;
-    pointerId: number;
-    startVx: number;
-    startVy: number;
-    curVx: number;
-    curVy: number;
-  } | null>(null);
-  let boxTransform = $state<{
-    mode: 'move' | 'resize';
-    fromBody?: boolean;
-    corner?: TextBoxCorner;
-    annotationId: number | null;
-    pageOrd: number;
-    pointerId: number;
-    startClientX: number;
-    startClientY: number;
-    slotWidth: number;
-    slotHeight: number;
-    startVpRect: NormalizedRect;
-    currentVpRect: NormalizedRect;
-    moved: boolean;
-  } | null>(null);
+  let activeTextBox = $state<ActiveTextBoxState | null>(null);
+  let textCreateDrag = $state<TextCreateDragState | null>(null);
+  let boxTransform = $state<TextBoxTransformState | null>(null);
   let pendingInkByPage = $state<Record<number, InkStroke[]>>({});
   let activeInkStroke = $state<{
     pageOrd: number;
@@ -631,18 +275,7 @@
   let unlistenAnnotationUpdated: UnlistenFn | null = null;
 
   // Hover micro-preview for internal PDF links (\ref, \cite, equations, TOC) + inter-document library bridge
-  let linkPreview = $state<{
-    pageOrd: number;
-    printedLabel: string | null;
-    dest: unknown;
-    imageUrl: string | null;
-    matchedLibraryDoc: CitationLinkItem | null;
-    loading: boolean;
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  } | null>(null);
+  let linkPreview = $state<LinkPreviewState | null>(null);
   let linkHoverShowTimer: ReturnType<typeof setTimeout> | null = null;
   let linkHoverHideTimer: ReturnType<typeof setTimeout> | null = null;
   let linkPreviewSeq = 0;
@@ -1024,6 +657,7 @@
       const pg = slots[idx]?.pageOrd ?? 1;
       if (currentPage !== pg) {
         currentPage = pg;
+        onPageChange?.(pg);
         scheduleReadingStateSave(false);
       }
       if (document.activeElement !== pageInputEl) {
@@ -1057,6 +691,7 @@
     scrollEl.scrollTo({ top: targetTop, behavior: 'auto' });
     scrollTop = targetTop;
     currentPage = clamped;
+    onPageChange?.(clamped);
     goToInput = String(clamped);
     scheduleReadingStateSave(false);
   }
@@ -1158,6 +793,18 @@
       }
     }
     jumpToPage(resolved.pageOrd, targetRects, true);
+  }
+
+  async function handleExternalPdfLink(url: string) {
+    try {
+      await api.openExternalUrl(url);
+    } catch (e) {
+      onStatusMessage?.(
+        lang === 'en'
+          ? `Could not open external link: ${String(e)}`
+          : `Impossibile aprire il link esterno: ${String(e)}`
+      );
+    }
   }
 
   function handleInternalLinkLeave() {
@@ -1678,20 +1325,6 @@
     inkTool = tool;
   }
 
-  function autoFocusTextBox(node: HTMLTextAreaElement) {
-    requestAnimationFrame(() => {
-      if (!node.isConnected) return;
-      node.focus({ preventScroll: true });
-      const end = node.value.length;
-      try {
-        node.setSelectionRange(end, end);
-      } catch {
-        // Ignore selection errors
-      }
-    });
-    return {};
-  }
-
   function isVisualTextBoxNote(ann: FileAnnotation): boolean {
     return ann.kind === 'note' && !ann.quoted_text.trim() && ann.rects.length === 1;
   }
@@ -2189,7 +1822,11 @@
         }
       })
       .catch((err) => {
-        onStatusMessage?.(`Errore salvataggio nota a mano: ${String(err)}`);
+        onStatusMessage?.(
+          lang === 'en'
+            ? `Failed saving handwritten note: ${String(err)}`
+            : `Errore salvataggio nota a mano: ${String(err)}`
+        );
       });
 
     return inkSavingPromise;
@@ -2472,7 +2109,9 @@
           })
           .catch((err) => {
             erasedPreviewIds = new Set();
-            onStatusMessage?.(`Errore gomma: ${String(err)}`);
+            onStatusMessage?.(
+              lang === 'en' ? `Eraser error: ${String(err)}` : `Errore gomma: ${String(err)}`
+            );
           });
       } else {
         erasedPreviewIds = new Set();
@@ -2664,7 +2303,11 @@
         );
       }
     } catch (e) {
-      onStatusMessage?.(`Errore OCR nota: ${String(e)}`);
+      onStatusMessage?.(
+        lang === 'en'
+          ? `Handwriting OCR error: ${String(e)}`
+          : `Errore OCR nota: ${String(e)}`
+      );
     }
   }
 
@@ -2867,7 +2510,10 @@
         .catch(() => {});
     } catch (e) {
       if (!destroyed && seq === loadSeq) {
-        loadError = `Impossibile aprire il documento: ${String(e)}`;
+        loadError =
+          lang === 'en'
+            ? `Unable to open document: ${String(e)}`
+            : `Impossibile aprire il documento: ${String(e)}`;
         loading = false;
       }
     }
@@ -2961,7 +2607,10 @@
         Object.keys(djvuImgUrls).length === 0 &&
         !loadError
       ) {
-        loadError = `Impossibile renderizzare la pagina DjVu: ${String(e)}`;
+        loadError =
+          lang === 'en'
+            ? `Unable to render DjVu page: ${String(e)}`
+            : `Impossibile renderizzare la pagina DjVu: ${String(e)}`;
       }
     } finally {
       djvuInFlight.delete(key);
@@ -3378,441 +3027,92 @@
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
+
 <div class="viewer-shell" bind:this={shellEl}>
-  <div class="viewer-toolbar">
-    <!-- Left sidebar toggles: Thumbnails / Outline / Annotations -->
-    <div class="group">
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={sidebarMode === 'thumbnails'}
-        title={tr(lang, 'thumbnailsTip')}
-        aria-label={tr(lang, 'thumbnailsTip')}
-        onclick={async () => {
-          const opening = sidebarMode !== 'thumbnails';
-          sidebarMode = opening ? 'thumbnails' : 'none';
-          if (opening) {
-            const nextTop = Math.max(0, (currentPage - 2) * THUMB_ROW_HEIGHT);
-            thumbScrollTop = nextTop;
-            await tick();
-            if (thumbSidebarEl) {
-              if (thumbSidebarEl.clientHeight > 0) {
-                thumbViewportHeight = thumbSidebarEl.clientHeight;
-              }
-              thumbSidebarEl.scrollTop = nextTop;
-            }
+  <ViewerToolbar
+    {lang}
+    {sidebarMode}
+    annotationsCount={annotations.length}
+    statementsCount={statements.length}
+    jumpBackCount={jumpBackStack.length}
+    jumpForwardCount={jumpForwardStack.length}
+    bind:goToInput
+    bind:pageInputEl
+    {pageCount}
+    {isCurrentPageBookmarked}
+    {zoomMode}
+    zoomPercent={Math.round(effectiveScaleForPage(currentPage) * 100)}
+    matchesCount={matches.length}
+    {activeMatchIndex}
+    {inkMode}
+    {hideAnnotations}
+    {snipMode}
+    {findBarOpen}
+    {showViewPopover}
+    {colorMode}
+    {spreadMode}
+    {rotationDeg}
+    {llmProvider}
+    hasDocInfo={Boolean(info)}
+    {askOpen}
+    canOpenExternal={Boolean(onOpenExternal)}
+    onToggleThumbnails={async () => {
+      const opening = sidebarMode !== 'thumbnails';
+      sidebarMode = opening ? 'thumbnails' : 'none';
+      if (opening) {
+        const nextTop = Math.max(0, (currentPage - 2) * THUMB_ROW_HEIGHT);
+        thumbScrollTop = nextTop;
+        await tick();
+        if (thumbSidebarEl) {
+          if (thumbSidebarEl.clientHeight > 0) {
+            thumbViewportHeight = thumbSidebarEl.clientHeight;
           }
-        }}
-      >
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="3" width="7" height="7" rx="1" />
-          <rect x="14" y="3" width="7" height="7" rx="1" />
-          <rect x="3" y="14" width="7" height="7" rx="1" />
-          <rect x="14" y="14" width="7" height="7" rx="1" />
-        </svg>
-      </button>
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={sidebarMode === 'outline'}
-        title={tr(lang, 'outlineTip')}
-        aria-label={tr(lang, 'outlineTip')}
-        onclick={() => (sidebarMode = sidebarMode === 'outline' ? 'none' : 'outline')}
-      >
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-          <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
-        </svg>
-      </button>
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={sidebarMode === 'annotations'}
-        title={`${tr(lang, 'annotationsTip')} (${annotations.length})`}
-        aria-label={tr(lang, 'annotationsTip')}
-        onclick={() => (sidebarMode = sidebarMode === 'annotations' ? 'none' : 'annotations')}
-      >
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 20h9" />
-          <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-        </svg>
-        {#if annotations.length > 0}
-          <span class="mini-count">{annotations.length}</span>
-        {/if}
-      </button>
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={sidebarMode === 'statements'}
-        title={tr(lang, 'statementsTip')}
-        aria-label={tr(lang, 'statementsTip')}
-        onclick={() => (sidebarMode = sidebarMode === 'statements' ? 'none' : 'statements')}
-      >
-        <span style="font-weight: 700; font-size: 13px; line-height: 1;">§</span>
-        {#if statements.length > 0}
-          <span class="mini-count">{statements.length}</span>
-        {/if}
-      </button>
-    </div>
-
-    <!-- Jump history Back/Forward (progressive disclosure: shown only when history non-empty) -->
-    {#if jumpBackStack.length > 0 || jumpForwardStack.length > 0}
-      <div class="group">
-        <button
-          type="button"
-          class="v-icon-btn"
-          disabled={jumpBackStack.length === 0}
-          title={tr(lang, 'jumpBackTip')}
-          aria-label={tr(lang, 'jumpBackTip')}
-          onclick={navigateJumpBack}
-        >
-          ←
-        </button>
-        <button
-          type="button"
-          class="v-icon-btn"
-          disabled={jumpForwardStack.length === 0}
-          title={tr(lang, 'jumpForwardTip')}
-          aria-label={tr(lang, 'jumpForwardTip')}
-          onclick={navigateJumpForward}
-        >
-          →
-        </button>
-      </div>
-    {/if}
-
-    <!-- Page indicator & Quick bookmark -->
-    <form class="group" onsubmit={handleGoToSubmit}>
-      <input
-        class="page-input"
-        bind:this={pageInputEl}
-        bind:value={goToInput}
-        title={lang === 'en' ? 'Page number (Enter to jump)' : 'Numero di pagina (Invio per andare)'}
-        aria-label={lang === 'en' ? 'Current page' : 'Pagina corrente'}
-      />
-      <span class="pg-total">/ {pageCount}</span>
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={isCurrentPageBookmarked}
-        title={isCurrentPageBookmarked
-          ? lang === 'en'
-            ? 'Remove page bookmark'
-            : 'Rimuovi segnalibro pagina'
-          : lang === 'en'
-            ? 'Bookmark this page'
-            : 'Aggiungi segnalibro a questa pagina'}
-        aria-label={tr(lang, 'kindBookmark')}
-        onclick={handleToggleBookmark}
-      >
-        <svg
-          viewBox="0 0 24 24"
-          width="14"
-          height="14"
-          fill={isCurrentPageBookmarked ? 'currentColor' : 'none'}
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
-        </svg>
-      </button>
-    </form>
-
-    <!-- Zoom controls -->
-    <div class="group">
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={zoomMode === 'fit-width'}
-        title={tr(lang, 'fitWidthTip')}
-        aria-label={tr(lang, 'fitWidthTip')}
-        onclick={() => {
-          zoomMode = 'fit-width';
-          scheduleReadingStateSave(false);
-        }}
-      >
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 8V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v3M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" />
-          <path d="M7 12h10M7 12l2.5-2.5M7 12l2.5 2.5M17 12l-2.5-2.5M17 12l-2.5 2.5" />
-        </svg>
-      </button>
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={zoomMode === 'fit-page'}
-        title={tr(lang, 'fitPageTip')}
-        aria-label={tr(lang, 'fitPageTip')}
-        onclick={() => {
-          zoomMode = 'fit-page';
-          scheduleReadingStateSave(false);
-        }}
-      >
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="5" y="3" width="14" height="18" rx="2" />
-          <path d="M9 9h6M9 15h6" />
-        </svg>
-      </button>
-      <button
-        type="button"
-        class="v-icon-btn"
-        title={tr(lang, 'zoomOutTip')}
-        aria-label={tr(lang, 'zoomOutTip')}
-        onclick={() => {
-          const curScale = effectiveScaleForPage(currentPage);
-          zoomMode = 'custom';
-          customZoom = Math.max(0.4, curScale - 0.15);
-          scheduleReadingStateSave(false);
-        }}
-      >
-        −
-      </button>
-      <span class="zoom-pct">
-        {Math.round(effectiveScaleForPage(currentPage) * 100)}%
-      </span>
-      <button
-        type="button"
-        class="v-icon-btn"
-        title={tr(lang, 'zoomInTip')}
-        aria-label={tr(lang, 'zoomInTip')}
-        onclick={() => {
-          const curScale = effectiveScaleForPage(currentPage);
-          zoomMode = 'custom';
-          customZoom = Math.min(3.5, curScale + 0.15);
-          scheduleReadingStateSave(false);
-        }}
-      >
-        +
-      </button>
-    </div>
-
-    <!-- Search match stepper when opened from library content search -->
-    {#if matches.length > 1}
-      <div class="group">
-        <button
-          type="button"
-          class="v-icon-btn"
-          title={lang === 'en' ? 'Previous match' : 'Passaggio precedente'}
-          onclick={() => onSelectMatchIndex?.((activeMatchIndex - 1 + matches.length) % matches.length)}
-        >
-          ◀
-        </button>
-        <span class="match-count">{activeMatchIndex + 1}/{matches.length}</span>
-        <button
-          type="button"
-          class="v-icon-btn"
-          title={lang === 'en' ? 'Next match' : 'Passaggio successivo'}
-          onclick={() => onSelectMatchIndex?.((activeMatchIndex + 1) % matches.length)}
-        >
-          ▶
-        </button>
-      </div>
-    {/if}
-
-    <!-- Right-aligned discreet tools: Handwritten Ink (⇧⌘D), Hide/Show Annotations, Area Snip (⇧⌘S), Find (⌘F), View Options (Color/2-up/Rotate), Ask Doc (if LLM active), External -->
-    <div class="group right-tools">
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={inkMode}
-        title={tr(lang, 'inkModeTip')}
-        aria-label={tr(lang, 'inkModeTip')}
-        onclick={() => toggleInkMode()}
-      >
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-          <path d="m15 5 4 4" />
-        </svg>
-      </button>
-
-      {#if annotations.length > 0 || hideAnnotations}
-        <button
-          type="button"
-          class="v-icon-btn"
-          class:active={hideAnnotations}
-          title={hideAnnotations ? tr(lang, 'showAnnotationsTip') : tr(lang, 'hideAnnotationsTip')}
-          aria-label={hideAnnotations ? tr(lang, 'showAnnotationsTip') : tr(lang, 'hideAnnotationsTip')}
-          onclick={() => {
-            hideAnnotations = !hideAnnotations;
-            if (hideAnnotations) {
-              void commitActiveTextBox();
-              selectedTextBoxId = null;
-            }
-          }}
-        >
-          {#if hideAnnotations}
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
-              <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
-              <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
-              <line x1="2" x2="22" y1="2" y2="22" />
-            </svg>
-          {:else}
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
-              <circle cx="12" cy="12" r="3" />
-            </svg>
-          {/if}
-        </button>
-      {/if}
-
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={snipMode}
-        title={tr(lang, 'areaSnipTip')}
-        aria-label={tr(lang, 'areaSnipTip')}
-        onclick={() => {
-          if (!snipMode && inkMode) toggleInkMode(false);
-          snipMode = !snipMode;
-          snipDrag = null;
-          snipPopover = null;
-          selectionPopover = null;
-        }}
-      >
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M6 2v14a2 2 0 0 0 2 2h14" />
-          <path d="M18 22V8a2 2 0 0 0-2-2H2" />
-        </svg>
-      </button>
-
-      <button
-        type="button"
-        class="v-icon-btn"
-        class:active={findBarOpen}
-        title={tr(lang, 'findInDocTip')}
-        aria-label={tr(lang, 'findInDocTip')}
-        onclick={() => (findBarOpen ? closeFindBar() : openFindBar())}
-      >
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
-          <circle cx="11" cy="11" r="7" />
-          <path d="m20 20-3.5-3.5" />
-        </svg>
-      </button>
-
-      <div class="view-popover-anchor">
-        <button
-          type="button"
-          class="v-icon-btn"
-          class:active={showViewPopover || colorMode !== 'normal' || spreadMode || rotationDeg !== 0}
-          title={tr(lang, 'viewOptionsTip')}
-          aria-label={tr(lang, 'viewOptionsTip')}
-          onclick={() => (showViewPopover = !showViewPopover)}
-        >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4" />
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-          </svg>
-        </button>
-
-        {#if showViewPopover}
-          <div class="view-popover" role="dialog" aria-label={tr(lang, 'viewOptionsTip')}>
-            <div class="vp-row">
-              <span class="vp-label">{tr(lang, 'pageColorLabel')}</span>
-              <div class="vp-seg">
-                <button
-                  type="button"
-                  class:active={colorMode === 'normal'}
-                  onclick={() => setColorMode('normal')}
-                >
-                  {tr(lang, 'colorNormal')}
-                </button>
-                <button
-                  type="button"
-                  class:active={colorMode === 'sepia'}
-                  onclick={() => setColorMode('sepia')}
-                >
-                  {tr(lang, 'colorSepia')}
-                </button>
-                <button
-                  type="button"
-                  class:active={colorMode === 'night'}
-                  onclick={() => setColorMode('night')}
-                >
-                  {tr(lang, 'colorNight')}
-                </button>
-              </div>
-            </div>
-
-            <div class="vp-row">
-              <span class="vp-label">{tr(lang, 'layoutLabel')}</span>
-              <div class="vp-seg">
-                <button
-                  type="button"
-                  class:active={!spreadMode}
-                  onclick={() => (spreadMode = false)}
-                >
-                  {tr(lang, 'onePage')}
-                </button>
-                <button
-                  type="button"
-                  class:active={spreadMode}
-                  onclick={() => (spreadMode = true)}
-                >
-                  {tr(lang, 'twoPages')}
-                </button>
-              </div>
-            </div>
-
-            <div class="vp-row">
-              <span class="vp-label">{tr(lang, 'rotationLabel')} {rotationDeg ? `(${rotationDeg}°)` : ''}</span>
-              <div class="vp-seg">
-                <button type="button" class="vp-icon-btn" onclick={() => rotateBy(-90)}>
-                  <Icon name="rotate-ccw" size={12} />
-                  <span>−90°</span>
-                </button>
-                <button type="button" class="vp-icon-btn" onclick={() => rotateBy(90)}>
-                  <Icon name="rotate-cw" size={12} />
-                  <span>+90°</span>
-                </button>
-                {#if rotationDeg !== 0}
-                  <button type="button" onclick={() => rotateBy(-rotationDeg)}>0°</button>
-                {/if}
-              </div>
-            </div>
-          </div>
-        {/if}
-      </div>
-
-      {#if llmProvider !== 'disabled' && info}
-        <button
-          type="button"
-          class="v-icon-btn"
-          class:active={askOpen}
-          title={lang === 'en' ? 'Ask this document (LLM)' : 'Chiedi a questo documento (LLM)'}
-          aria-label={tr(lang, 'askDocumentTitle')}
-          onclick={() => {
-            if (!askOpen) {
-              askInitialScope = 'document';
-            }
-            askOpen = !askOpen;
-          }}
-        >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="m12 3 1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8z" />
-            <path d="M5 17h14M5 21h9" />
-          </svg>
-        </button>
-      {/if}
-
-      {#if onOpenExternal}
-        <button
-          type="button"
-          class="v-icon-btn"
-          title={tr(lang, 'openExternalTip')}
-          aria-label={tr(lang, 'openExternalTip')}
-          onclick={() => onOpenExternal?.(fileId, currentPage)}
-        >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-            <path d="M15 3h6v6" />
-            <path d="M10 14 21 3" />
-          </svg>
-        </button>
-      {/if}
-    </div>
-  </div>
+          thumbSidebarEl.scrollTop = nextTop;
+        }
+      }
+    }}
+    onToggleSidebar={(mode) => (sidebarMode = sidebarMode === mode ? 'none' : mode)}
+    onJumpBack={navigateJumpBack}
+    onJumpForward={navigateJumpForward}
+    onGoToSubmit={handleGoToSubmit}
+    onToggleBookmark={handleToggleBookmark}
+    onSetZoomMode={(mode) => {
+      zoomMode = mode;
+      scheduleReadingStateSave(false);
+    }}
+    onZoomStep={(delta) => {
+      const curScale = effectiveScaleForPage(currentPage);
+      zoomMode = 'custom';
+      customZoom = Math.max(0.4, Math.min(3.5, curScale + delta));
+      scheduleReadingStateSave(false);
+    }}
+    {onSelectMatchIndex}
+    onToggleInkMode={() => toggleInkMode()}
+    onToggleHideAnnotations={() => {
+      hideAnnotations = !hideAnnotations;
+      if (hideAnnotations) {
+        void commitActiveTextBox();
+        selectedTextBoxId = null;
+      }
+    }}
+    onToggleSnipMode={() => {
+      if (!snipMode && inkMode) toggleInkMode(false);
+      snipMode = !snipMode;
+      snipDrag = null;
+      snipPopover = null;
+      selectionPopover = null;
+    }}
+    onToggleFindBar={() => (findBarOpen ? closeFindBar() : openFindBar())}
+    onToggleViewPopover={() => (showViewPopover = !showViewPopover)}
+    onSetColorMode={setColorMode}
+    onSetSpreadMode={(sp) => (spreadMode = sp)}
+    onRotateBy={rotateBy}
+    onToggleAsk={() => {
+      if (!askOpen) askInitialScope = 'document';
+      askOpen = !askOpen;
+    }}
+    onOpenExternal={() => onOpenExternal?.(fileId, currentPage)}
+  />
 
   {#if inkMode}
     <ViewerInkToolbar
@@ -3874,7 +3174,6 @@
     />
   {/if}
 
-  <!-- Floating Find bar (progressive disclosure: appears only on ⌘F / Find click) -->
   {#if findBarOpen}
     <form class="floating-find-bar" onsubmit={runInDocSearch}>
       <input
@@ -3907,171 +3206,41 @@
     </form>
   {/if}
 
-  <!-- Floating hover preview popover for internal PDF links (\ref, \cite, equations, TOC) -->
   {#if linkPreview}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="link-preview-popover mode-{colorMode}"
-      style="left: {linkPreview.x}px; top: {linkPreview.y}px; width: {linkPreview.width + 12}px;"
-      onmouseenter={cancelLinkPreviewHide}
-      onmouseleave={handleInternalLinkLeave}
-    >
-      <div class="lp-head">
-        <span>
-          {tr(lang, 'linkPreviewLabel')} {linkPreview.printedLabel ?? linkPreview.pageOrd}
-        </span>
-        <button
-          type="button"
-          class="lp-jump-btn"
-          onclick={() => {
-            const d = linkPreview?.dest;
+    <ViewerLinkPreview
+      {lang}
+      {linkPreview}
+      {colorMode}
+      onMouseEnter={cancelLinkPreviewHide}
+      onMouseLeave={handleInternalLinkLeave}
+      onJump={(dest) => {
+        clearLinkPreviewTimers();
+        linkPreview = null;
+        if (dest !== undefined) void handleInternalPdfLink(dest);
+      }}
+      onOpenLibraryDoc={onOpenLibraryDoc
+        ? (doc, inSplit) => {
             clearLinkPreviewTimers();
             linkPreview = null;
-            if (d !== undefined) void handleInternalPdfLink(d);
-          }}
-        >
-          {tr(lang, 'goToPageBtn')}
-        </button>
-      </div>
-      <div class="lp-body" style="height: {linkPreview.height}px;">
-        {#if linkPreview.imageUrl}
-          <button
-            type="button"
-            class="lp-img-btn"
-            onclick={() => {
-              const d = linkPreview?.dest;
-              clearLinkPreviewTimers();
-              linkPreview = null;
-              if (d !== undefined) void handleInternalPdfLink(d);
-            }}
-          >
-            <img
-              src={linkPreview.imageUrl}
-              alt={`Preview p. ${linkPreview.pageOrd}`}
-              class="lp-img"
-              style="width: {linkPreview.width}px; height: {linkPreview.height}px;"
-            />
-          </button>
-        {:else}
-          <div class="lp-loading">{lang === 'en' ? 'Loading preview…' : 'Caricamento anteprima…'}</div>
-        {/if}
-      </div>
-      {#if linkPreview.matchedLibraryDoc && onOpenLibraryDoc}
-        {@const matchedDoc = linkPreview.matchedLibraryDoc}
-        <div class="lp-library-bridge">
-          <div class="lp-lib-info" title={matchedDoc.title}>
-            <span class="lp-lib-badge">✓ {tr(lang, 'ownedInLibraryBadge')}</span>
-            <span class="lp-lib-title">{matchedDoc.title}</span>
-          </div>
-          <div class="lp-lib-actions">
-            <button
-              type="button"
-              class="lp-lib-btn primary"
-              onclick={() => {
-                clearLinkPreviewTimers();
-                linkPreview = null;
-                onOpenLibraryDoc(matchedDoc, false);
-              }}
-            >
-              {tr(lang, 'openInPaperoBtn')}
-            </button>
-            <button
-              type="button"
-              class="lp-lib-btn"
-              onclick={() => {
-                clearLinkPreviewTimers();
-                linkPreview = null;
-                onOpenLibraryDoc(matchedDoc, true);
-              }}
-            >
-              <Icon name="columns" size={12} />
-              <span>{tr(lang, 'openSideBySideBtn')}</span>
-            </button>
-          </div>
-        </div>
-      {/if}
-    </div>
+            onOpenLibraryDoc(doc, inSplit);
+          }
+        : undefined}
+    />
   {/if}
 
-  <!-- Floating disappearing Selection Popover for non-destructive highlights, notes & Ask -->
   {#if selectionPopover}
-    <div
-      class="selection-popover"
-      style="left: {selectionPopover.x}px; top: {selectionPopover.y}px;"
-      role="toolbar"
-      aria-label={lang === 'en' ? 'Text selection actions' : 'Azioni selezione testo'}
-    >
-      {#if !selectionPopover.addingNote}
-        <button
-          type="button"
-          class="sel-dot dot-yellow"
-          title={lang === 'en' ? 'Highlight yellow' : 'Evidenzia giallo'}
-          onclick={() => saveSelectionAnnotation('highlight', 'yellow')}
-        ></button>
-        <button
-          type="button"
-          class="sel-dot dot-green"
-          title={lang === 'en' ? 'Highlight green' : 'Evidenzia verde'}
-          onclick={() => saveSelectionAnnotation('highlight', 'green')}
-        ></button>
-        <button
-          type="button"
-          class="sel-dot dot-blue"
-          title={lang === 'en' ? 'Highlight blue' : 'Evidenzia blu'}
-          onclick={() => saveSelectionAnnotation('highlight', 'blue')}
-        ></button>
-        <button
-          type="button"
-          class="sel-dot dot-pink"
-          title={lang === 'en' ? 'Highlight pink' : 'Evidenzia rosa'}
-          onclick={() => saveSelectionAnnotation('highlight', 'pink')}
-        ></button>
-        <span class="sel-sep"></span>
-        <button
-          type="button"
-          class="sel-action"
-          onclick={() => {
-            if (selectionPopover) selectionPopover = { ...selectionPopover, addingNote: true };
-          }}
-        >
-          {tr(lang, 'kindNote')}
-        </button>
-        {#if llmProvider !== 'disabled'}
-          <button type="button" class="sel-action accent" onclick={openAskWithSelection}>
-            {tr(lang, 'askSendBtn')}
-          </button>
-        {/if}
-      {:else}
-        <div class="sel-note-box">
-          <textarea
-            rows="2"
-            placeholder={lang === 'en' ? 'Note (Markdown / LaTeX $...$)…' : 'Nota (Markdown / LaTeX $...$)…'}
-            bind:value={selectionPopover.noteDraft}
-          ></textarea>
-          <div class="sel-note-actions">
-            <button
-              type="button"
-              class="sel-action"
-              onclick={() => (selectionPopover = null)}
-            >
-              {tr(lang, 'cancel')}
-            </button>
-            <button
-              type="button"
-              class="sel-action accent"
-              onclick={() =>
-                saveSelectionAnnotation(
-                  'note',
-                  selectionPopover?.noteColor ?? 'yellow',
-                  selectionPopover?.noteDraft ?? ''
-                )}
-            >
-              {lang === 'en' ? 'Save note' : 'Salva nota'}
-            </button>
-          </div>
-        </div>
-      {/if}
-    </div>
+    <ViewerSelectionPopover
+      {lang}
+      bind:popover={selectionPopover}
+      {llmProvider}
+      onHighlight={(color) => saveSelectionAnnotation('highlight', color)}
+      onStartNote={() => {
+        if (selectionPopover) selectionPopover = { ...selectionPopover, addingNote: true };
+      }}
+      onSaveNote={(color, draft) => saveSelectionAnnotation('note', color, draft)}
+      onCancel={() => (selectionPopover = null)}
+      onAskSelection={openAskWithSelection}
+    />
   {/if}
 
   <div class="viewer-body">
@@ -4095,7 +3264,11 @@
                   {@const thumbUrl = djvuImgUrls[`${fileId}:${p}:60`]}
                   <div use:djvuThumbAction={p}>
                     {#if thumbUrl}
-                      <img src={thumbUrl} alt={`Pagina ${p}`} class="thumb-img" />
+                      <img
+                        src={thumbUrl}
+                        alt={lang === 'en' ? `Page ${p}` : `Pagina ${p}`}
+                        class="thumb-img"
+                      />
                     {:else}
                       <div class="thumb-placeholder">p. {p}</div>
                     {/if}
@@ -4199,10 +3372,6 @@
           {#each visibleSlots as slot (slot.pageOrd)}
             {@const pageAnns = annotationsByPage.get(slot.pageOrd) ?? []}
             {@const pageVisualNotes = pageAnns.filter(isVisualTextBoxNote)}
-            {@const pageNewDraftBox =
-              activeTextBox && activeTextBox.annotationId === null && activeTextBox.pageOrd === slot.pageOrd
-                ? activeTextBox
-                : null}
             {@const pageFindHits = searchMatchesByPage.get(slot.pageOrd) ?? []}
             {@const pageSavedInkPaths = savedInkPathsByPage.get(slot.pageOrd) ?? []}
             {@const pagePendingInkPaths = pendingInkPathsByPage.get(slot.pageOrd) ?? []}
@@ -4214,66 +3383,34 @@
               style="top: {slot.top}px; left: {slot.leftPx}px; width: {slot.width}px; height: {slot.height}px;"
             >
               {#if info.format === 'pdf' && pdfDoc && pdfjsMod}
-                <div
-                  class="pdf-page-surface"
-                  use:pdfPageAction={{
-                    pdfjsLib: pdfjsMod,
-                    doc: pdfDoc,
-                    fileId: info.file_id,
-                    hasOcrText: Boolean(info.has_ocr_text),
-                    pageOrd: slot.pageOrd,
-                    scale: slot.scale,
-                    rotation: rotationDeg,
-                    width: slot.width,
-                    height: slot.height,
-                    onInternalLink: handleInternalPdfLink,
-                    onInternalLinkHover: handleInternalLinkHover,
-                    onInternalLinkLeave: handleInternalLinkLeave,
-                  }}
-                >
-                  <canvas class="pdf-canvas page-media"></canvas>
-                  <div class="textLayer"></div>
-                  <div class="linkLayer"></div>
-                </div>
+                <PdfPageSurface
+                  {lang}
+                  pdfjsLib={pdfjsMod}
+                  doc={pdfDoc}
+                  fileId={info.file_id}
+                  hasOcrText={Boolean(info.has_ocr_text)}
+                  pageOrd={slot.pageOrd}
+                  scale={slot.scale}
+                  rotation={rotationDeg}
+                  width={slot.width}
+                  height={slot.height}
+                  ocrSpansCache={pdfOcrSpansCache}
+                  onInternalLink={handleInternalPdfLink}
+                  onInternalLinkHover={handleInternalLinkHover}
+                  onInternalLinkLeave={handleInternalLinkLeave}
+                  onExternalLink={handleExternalPdfLink}
+                />
               {:else}
                 {@const pageDpi = slot.scale > 1.3 ? 200 : 150}
-                {@const pageImgUrl = djvuImgUrls[`${fileId}:${slot.pageOrd}:${pageDpi}`]}
-                {@const swappedDjvu = rotationDeg % 180 !== 0}
-                <div
-                  class="djvu-rot-wrap"
-                  style={swappedDjvu
-                    ? `position:absolute;left:50%;top:50%;width:${slot.height}px;height:${slot.width}px;transform:translate(-50%,-50%) rotate(${rotationDeg}deg);`
-                    : rotationDeg === 180
-                      ? 'transform:rotate(180deg);'
-                      : ''}
-                >
-                  {#if pageImgUrl}
-                    <img
-                      class="djvu-page-img page-media"
-                      src={pageImgUrl}
-                      alt={`Pagina ${slot.pageOrd}`}
-                      draggable="false"
-                    />
-                  {:else}
-                    <div class="page-placeholder">Rendering DjVu p. {slot.pageOrd}…</div>
-                  {/if}
-                  <div
-                    class="djvu-text-layer"
-                    use:djvuTextLayerAction={{
-                      spanCount: (djvuSpansCache[slot.pageOrd] ?? []).length,
-                      width: slot.width,
-                      height: slot.height,
-                    }}
-                  >
-                    {#each djvuSpansCache[slot.pageOrd] ?? [] as sp}
-                      <span
-                        class="djvu-text-span"
-                        data-w-pct={sp.bbox.w * 100}
-                        style="left: {sp.bbox.x * 100}%; top: {sp.bbox.y * 100}%; height: {sp.bbox.h * 100}%; font-size: {Math.max(8, sp.bbox.h * (rotationDeg === 90 || rotationDeg === 270 ? slot.width : slot.height) * 0.85)}px;"
-                      >{sp.text}</span>
-                    {/each}
-                  </div>
-                </div>
+                <DjvuPageSurface
+                  {lang}
+                  pageOrd={slot.pageOrd}
+                  width={slot.width}
+                  height={slot.height}
+                  {rotationDeg}
+                  imgUrl={djvuImgUrls[`${fileId}:${slot.pageOrd}:${pageDpi}`]}
+                  spans={djvuSpansCache[slot.pageOrd] ?? []}
+                />
               {/if}
 
               <!-- Saved non-destructive highlight & snip overlays -->
@@ -4294,413 +3431,48 @@
                 </div>
               {/if}
 
-              <!-- Saved & pending vector handwritten ink annotations (memoized paths) -->
-              {#if !hideAnnotations && (pageSavedInkPaths.length > 0 || pagePendingInkPaths.length > 0)}
-                {@const shortSidePx = Math.min(slot.width, slot.height)}
-                {@const isNight = colorMode === 'night'}
-                <svg
-                  class="ink-layer"
-                  viewBox="0 0 1000 1000"
-                  preserveAspectRatio="none"
-                  aria-hidden="true"
-                >
-                  {#each pageSavedInkPaths as sp (sp.id)}
-                    {#if !erasedPreviewIds.has(sp.id)}
-                      <path
-                        d={sp.d}
-                        fill="none"
-                        stroke={inkStrokeCssColor(sp.color, isNight)}
-                        stroke-width={Math.max(1.2, sp.widthNorm * shortSidePx)}
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-opacity={sp.isHighlighter ? 0.34 : 0.95}
-                        vector-effect="non-scaling-stroke"
-                      />
-                    {/if}
-                  {/each}
-                  {#each pagePendingInkPaths as sp (sp.id)}
-                    <path
-                      d={sp.d}
-                      fill="none"
-                      stroke={inkStrokeCssColor(sp.color, isNight)}
-                      stroke-width={Math.max(1.2, sp.widthNorm * shortSidePx)}
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-opacity={sp.isHighlighter ? 0.34 : 0.95}
-                      vector-effect="non-scaling-stroke"
-                    />
-                  {/each}
-                </svg>
-              {/if}
-
-              {#if !hideAnnotations && pageLiveStroke}
-                {@const shortSidePx = Math.min(slot.width, slot.height)}
-                {@const isNight = colorMode === 'night'}
-                <svg
-                  class="ink-layer ink-live-layer"
-                  viewBox="0 0 1000 1000"
-                  preserveAspectRatio="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d={strokeToViewportSvgPath(pageLiveStroke, rotationDeg)}
-                    fill="none"
-                    stroke={inkStrokeCssColor(pageLiveStroke.color, isNight)}
-                    stroke-width={Math.max(1.2, pageLiveStroke.width_norm * shortSidePx)}
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-opacity={pageLiveStroke.tool === 'highlighter' ? 0.34 : 0.95}
-                    vector-effect="non-scaling-stroke"
-                  />
-                </svg>
-              {/if}
-
-              {#if inkMode}
-                <div
-                  class="ink-capture-overlay"
-                  class:touch-scroll={inkTouchScrolls && inkTool !== 'text'}
-                  class:eraser-cursor={inkTool === 'eraser'}
-                  class:text-cursor={inkTool === 'text'}
-                  onpointerdown={(e) => handleInkPointerDown(slot.pageOrd, e)}
-                  onpointermove={(e) => handleInkPointerMove(slot.pageOrd, e)}
-                  onpointerup={(e) => handleInkPointerUp(slot.pageOrd, e)}
-                  onpointercancel={(e) => handleInkPointerUp(slot.pageOrd, e)}
-                >
-                  {#if textCreateDrag && textCreateDrag.pageOrd === slot.pageOrd}
-                    {@const tx = Math.min(textCreateDrag.startVx, textCreateDrag.curVx)}
-                    {@const ty = Math.min(textCreateDrag.startVy, textCreateDrag.curVy)}
-                    {@const tw = Math.abs(textCreateDrag.curVx - textCreateDrag.startVx)}
-                    {@const th = Math.abs(textCreateDrag.curVy - textCreateDrag.startVy)}
-                    {#if tw >= 0.01 || th >= 0.01}
-                      <div
-                        class="text-create-drag-box"
-                        style="left: {tx * 100}%; top: {ty * 100}%; width: {tw * 100}%; height: {th * 100}%;"
-                      ></div>
-                    {/if}
-                  {/if}
-                </div>
-              {/if}
-
-              <!-- Resizable & Draggable Visual Virtual Text Boxes directly on the page -->
-              {#if !hideAnnotations && (pageVisualNotes.length > 0 || pageNewDraftBox)}
-                {@const isNight = colorMode === 'night'}
-                {@const passThroughToPen = inkMode && inkTool !== 'text'}
-                {#each pageVisualNotes as ann (ann.id)}
-                  {@const isEditing = activeTextBox?.annotationId === ann.id}
-                  {@const isSelected = isEditing || selectedTextBoxId === ann.id}
-                  {@const isTransforming = boxTransform?.annotationId === ann.id}
-                  {@const baseCanon = isEditing && activeTextBox
-                    ? activeTextBox.canonicalRect
-                    : resolveVisualNoteRect(ann.rects[0])}
-                  {@const vr = isTransforming && boxTransform
-                    ? boxTransform.currentVpRect
-                    : rotationDeg === 0
-                      ? baseCanon
-                      : canonicalRectToViewportRect(baseCanon, rotationDeg)}
-                  {@const boxColor = (isEditing && activeTextBox ? activeTextBox.color : (ann.color as InkColor)) || 'blue'}
-                  {@const boxFamily = isEditing && activeTextBox ? activeTextBox.fontFamily : getNoteFontFamily(ann)}
-                  {@const boxSizePt = isEditing && activeTextBox ? activeTextBox.fontSizePt : getNoteFontSizePt(ann)}
-                  {@const scaledFontPx = Math.max(8.5, Math.round(boxSizePt * slot.scale * 10) / 10)}
-                  {@const barBelow = vr.y * slot.height < 36}
-                  {@const barAlignRight = vr.x > 0.5}
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div
-                    class="visual-text-box vtb-{boxColor}"
-                    class:selected={isSelected}
-                    class:editing={isEditing}
-                    class:pass-through={passThroughToPen && !isSelected}
-                    style="left: {vr.x * 100}%; top: {vr.y * 100}%; width: {vr.w * 100}%; height: {vr.h * 100}%; --vtb-text-color: {textNoteCssColor(boxColor, isNight)}; --vtb-font-family: {textNoteFontCssFamily(boxFamily)}; --vtb-font-size: {scaledFontPx}px;"
-                    onpointerdown={(e) => e.stopPropagation()}
-                  >
-                    {#if isEditing && activeTextBox}
-                      <textarea
-                        use:autoFocusTextBox
-                        class="vtb-textarea"
-                        placeholder={tr(lang, 'textBoxPlaceholder')}
-                        bind:value={activeTextBox.draft}
-                        onkeydown={(e) => {
-                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                            e.preventDefault();
-                            void commitActiveTextBox();
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void commitActiveTextBox();
-                          }
-                        }}
-                      ></textarea>
-                    {:else}
-                      <div
-                        class="vtb-content"
-                        title={tr(lang, 'pinnedNoteTip')}
-                        ondblclick={(e) => {
-                          e.stopPropagation();
-                          enterEditTextBox(ann);
-                        }}
-                        onpointerdown={(e) =>
-                          startTextBoxTransform('move', slot.pageOrd, ann.id, vr, e, { fromBody: true })}
-                        onpointermove={handleTextBoxTransformMove}
-                        onpointerup={(e) => void handleTextBoxTransformUp(e, ann)}
-                        onpointercancel={() => (boxTransform = null)}
-                      >
-                        <MathMarkdown text={ann.note_markdown} compact={true} />
-                      </div>
-                    {/if}
-
-                    {#if isSelected}
-                      <!-- 4 Corner Resize Handles (nw, ne, sw, se) -->
-                      {#each ['nw', 'ne', 'sw', 'se'] as corner (corner)}
-                        <div
-                          class="vtb-corner vtb-corner-{corner}"
-                          onpointerdown={(e) =>
-                            startTextBoxTransform('resize', slot.pageOrd, ann.id, vr, e, {
-                              corner: corner as TextBoxCorner,
-                            })}
-                          onpointermove={handleTextBoxTransformMove}
-                          onpointerup={(e) => void handleTextBoxTransformUp(e, ann)}
-                          onpointercancel={() => (boxTransform = null)}
-                        ></div>
-                      {/each}
-
-                      <!-- Floating mini formatting & move toolbar -->
-                      <div
-                        class="vtb-mini-bar"
-                        class:below={barBelow}
-                        class:align-right={barAlignRight}
-                        onpointerdown={(e) => e.stopPropagation()}
-                      >
-                        <span
-                          class="vtb-move-grip"
-                          title={lang === 'en' ? 'Drag to move box' : 'Trascina per spostare il box'}
-                          onpointerdown={(e) =>
-                            startTextBoxTransform('move', slot.pageOrd, ann.id, vr, e)}
-                          onpointermove={handleTextBoxTransformMove}
-                          onpointerup={(e) => void handleTextBoxTransformUp(e, ann)}
-                          onpointercancel={() => (boxTransform = null)}
-                        ><Icon name="grip-vertical" size={12} /></span>
-
-                        <select
-                          class="vtb-mini-select"
-                          aria-label={lang === 'en' ? 'Font' : 'Font'}
-                          value={boxFamily}
-                          onchange={(e) =>
-                            handleSelectTextFontFamily(
-                              (e.currentTarget as HTMLSelectElement).value as TextNoteFontFamily
-                            )}
-                        >
-                          <option value="sans">{tr(lang, 'fontSans')}</option>
-                          <option value="serif">{tr(lang, 'fontSerif')}</option>
-                          <option value="mono">{tr(lang, 'fontMono')}</option>
-                          <option value="hand">{tr(lang, 'fontHand')}</option>
-                        </select>
-
-                        <button
-                          type="button"
-                          class="vtb-mini-btn"
-                          title={lang === 'en' ? 'Smaller text' : 'Riduci testo'}
-                          onclick={() => handleChangeTextFontSizePt(boxSizePt - 1)}
-                        >A−</button>
-                        <select
-                          class="vtb-mini-select vtb-size-select"
-                          aria-label={lang === 'en' ? 'Font size' : 'Dimensione testo'}
-                          value={boxSizePt}
-                          onchange={(e) =>
-                            handleChangeTextFontSizePt(
-                              Number((e.currentTarget as HTMLSelectElement).value) || 12
-                            )}
-                        >
-                          {#if !(TEXT_BOX_FONT_SIZES as readonly number[]).includes(boxSizePt)}
-                            <option value={boxSizePt}>{boxSizePt}</option>
-                          {/if}
-                          {#each TEXT_BOX_FONT_SIZES as sz}
-                            <option value={sz}>{sz}</option>
-                          {/each}
-                        </select>
-                        <button
-                          type="button"
-                          class="vtb-mini-btn"
-                          title={lang === 'en' ? 'Larger text' : 'Ingrandisci testo'}
-                          onclick={() => handleChangeTextFontSizePt(boxSizePt + 1)}
-                        >A+</button>
-
-                        <div class="vtb-mini-colors">
-                          {#each INK_COLORS as c}
-                            <button
-                              type="button"
-                              class="vtb-color-dot"
-                              class:active={boxColor === c.id}
-                              style="background: {c.hex};"
-                              title={lang === 'en' ? c.labelEn : c.labelIt}
-                              onclick={() => handleSelectToolbarColor(c.id)}
-                            ></button>
-                          {/each}
-                        </div>
-
-                        {#if isEditing}
-                          <button
-                            type="button"
-                            class="vtb-mini-btn primary"
-                            title={tr(lang, 'save')}
-                            onclick={() => void commitActiveTextBox()}
-                          ><Icon name="check" size={12} strokeWidth={2.3} /></button>
-                        {:else}
-                          <button
-                            type="button"
-                            class="vtb-mini-btn"
-                            title={lang === 'en' ? 'Edit text' : 'Modifica testo'}
-                            onclick={() => enterEditTextBox(ann)}
-                          ><Icon name="edit" size={12} /></button>
-                        {/if}
-                        <button
-                          type="button"
-                          class="vtb-mini-btn danger"
-                          title={lang === 'en' ? 'Delete note' : 'Elimina nota'}
-                          onclick={() => {
-                            if (activeTextBox?.annotationId === ann.id) activeTextBox = null;
-                            if (selectedTextBoxId === ann.id) selectedTextBoxId = null;
-                            void handleDeleteAnnotation(ann.id);
-                          }}
-                        ><Icon name="trash" size={12} /></button>
-                      </div>
-                    {/if}
-                  </div>
-                {/each}
-
-                <!-- Newly created unsaved visual text box being typed directly on the page -->
-                {#if pageNewDraftBox}
-                  {@const isTransformingNew =
-                    boxTransform?.annotationId === null && boxTransform.pageOrd === slot.pageOrd}
-                  {@const vr = isTransformingNew && boxTransform
-                    ? boxTransform.currentVpRect
-                    : rotationDeg === 0
-                      ? pageNewDraftBox.canonicalRect
-                      : canonicalRectToViewportRect(pageNewDraftBox.canonicalRect, rotationDeg)}
-                  {@const scaledFontPx = Math.max(8.5, Math.round(pageNewDraftBox.fontSizePt * slot.scale * 10) / 10)}
-                  {@const barBelow = vr.y * slot.height < 36}
-                  {@const barAlignRight = vr.x > 0.5}
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div
-                    class="visual-text-box vtb-{pageNewDraftBox.color} selected editing"
-                    style="left: {vr.x * 100}%; top: {vr.y * 100}%; width: {vr.w * 100}%; height: {vr.h * 100}%; --vtb-text-color: {textNoteCssColor(pageNewDraftBox.color, isNight)}; --vtb-font-family: {textNoteFontCssFamily(pageNewDraftBox.fontFamily)}; --vtb-font-size: {scaledFontPx}px;"
-                    onpointerdown={(e) => e.stopPropagation()}
-                  >
-                    <textarea
-                      use:autoFocusTextBox
-                      class="vtb-textarea"
-                      placeholder={tr(lang, 'textBoxPlaceholder')}
-                      bind:value={pageNewDraftBox.draft}
-                      onkeydown={(e) => {
-                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                          e.preventDefault();
-                          void commitActiveTextBox();
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          activeTextBox = null;
-                        }
-                      }}
-                    ></textarea>
-
-                    {#each ['nw', 'ne', 'sw', 'se'] as corner (corner)}
-                      <div
-                        class="vtb-corner vtb-corner-{corner}"
-                        onpointerdown={(e) =>
-                          startTextBoxTransform('resize', slot.pageOrd, null, vr, e, {
-                            corner: corner as TextBoxCorner,
-                          })}
-                        onpointermove={handleTextBoxTransformMove}
-                        onpointerup={(e) => void handleTextBoxTransformUp(e)}
-                        onpointercancel={() => (boxTransform = null)}
-                      ></div>
-                    {/each}
-
-                    <div
-                      class="vtb-mini-bar"
-                      class:below={barBelow}
-                      class:align-right={barAlignRight}
-                      onpointerdown={(e) => e.stopPropagation()}
-                    >
-                      <span
-                        class="vtb-move-grip"
-                        title={lang === 'en' ? 'Drag to move box' : 'Trascina per spostare il box'}
-                        onpointerdown={(e) =>
-                          startTextBoxTransform('move', slot.pageOrd, null, vr, e)}
-                        onpointermove={handleTextBoxTransformMove}
-                        onpointerup={(e) => void handleTextBoxTransformUp(e)}
-                        onpointercancel={() => (boxTransform = null)}
-                      ><Icon name="grip-vertical" size={12} /></span>
-
-                      <select
-                        class="vtb-mini-select"
-                        aria-label={lang === 'en' ? 'Font' : 'Font'}
-                        value={pageNewDraftBox.fontFamily}
-                        onchange={(e) =>
-                          handleSelectTextFontFamily(
-                            (e.currentTarget as HTMLSelectElement).value as TextNoteFontFamily
-                          )}
-                      >
-                        <option value="sans">{tr(lang, 'fontSans')}</option>
-                        <option value="serif">{tr(lang, 'fontSerif')}</option>
-                        <option value="mono">{tr(lang, 'fontMono')}</option>
-                        <option value="hand">{tr(lang, 'fontHand')}</option>
-                      </select>
-
-                      <button
-                        type="button"
-                        class="vtb-mini-btn"
-                        onclick={() => handleChangeTextFontSizePt(pageNewDraftBox.fontSizePt - 1)}
-                      >A−</button>
-                      <select
-                        class="vtb-mini-select vtb-size-select"
-                        aria-label={lang === 'en' ? 'Font size' : 'Dimensione testo'}
-                        value={pageNewDraftBox.fontSizePt}
-                        onchange={(e) =>
-                          handleChangeTextFontSizePt(
-                            Number((e.currentTarget as HTMLSelectElement).value) || 12
-                          )}
-                      >
-                        {#if !(TEXT_BOX_FONT_SIZES as readonly number[]).includes(pageNewDraftBox.fontSizePt)}
-                          <option value={pageNewDraftBox.fontSizePt}>{pageNewDraftBox.fontSizePt}</option>
-                        {/if}
-                        {#each TEXT_BOX_FONT_SIZES as sz}
-                          <option value={sz}>{sz}</option>
-                        {/each}
-                      </select>
-                      <button
-                        type="button"
-                        class="vtb-mini-btn"
-                        onclick={() => handleChangeTextFontSizePt(pageNewDraftBox.fontSizePt + 1)}
-                      >A+</button>
-
-                      <div class="vtb-mini-colors">
-                        {#each INK_COLORS as c}
-                          <button
-                            type="button"
-                            class="vtb-color-dot"
-                            class:active={pageNewDraftBox.color === c.id}
-                            style="background: {c.hex};"
-                            title={lang === 'en' ? c.labelEn : c.labelIt}
-                            onclick={() => handleSelectToolbarColor(c.id)}
-                          ></button>
-                        {/each}
-                      </div>
-
-                      <button
-                        type="button"
-                        class="vtb-mini-btn primary"
-                        title={tr(lang, 'save')}
-                        onclick={() => void commitActiveTextBox()}
-                      >✓</button>
-                      <button
-                        type="button"
-                        class="vtb-mini-btn danger"
-                        title={tr(lang, 'cancel')}
-                        onclick={() => (activeTextBox = null)}
-                      >×</button>
-                    </div>
-                  </div>
-                {/if}
-              {/if}
+              <ViewerInkLayer
+                {lang}
+                pageOrd={slot.pageOrd}
+                slotWidth={slot.width}
+                slotHeight={slot.height}
+                slotScale={slot.scale}
+                {rotationDeg}
+                {colorMode}
+                {hideAnnotations}
+                {inkMode}
+                {inkTool}
+                {inkTouchScrolls}
+                savedInkPaths={pageSavedInkPaths}
+                pendingInkPaths={pagePendingInkPaths}
+                liveStroke={pageLiveStroke}
+                {erasedPreviewIds}
+                {textCreateDrag}
+                visualNotes={pageVisualNotes}
+                {activeTextBox}
+                {selectedTextBoxId}
+                {boxTransform}
+                {getNoteFontFamily}
+                {getNoteFontSizePt}
+                onInkPointerDown={handleInkPointerDown}
+                onInkPointerMove={handleInkPointerMove}
+                onInkPointerUp={handleInkPointerUp}
+                onCommitActiveTextBox={commitActiveTextBox}
+                onCancelDraftTextBox={() => (activeTextBox = null)}
+                onEnterEditTextBox={enterEditTextBox}
+                onStartTextBoxTransform={startTextBoxTransform}
+                onTextBoxTransformMove={handleTextBoxTransformMove}
+                onTextBoxTransformUp={handleTextBoxTransformUp}
+                onCancelTextBoxTransform={() => (boxTransform = null)}
+                onSelectTextFontFamily={handleSelectTextFontFamily}
+                onChangeTextFontSizePt={handleChangeTextFontSizePt}
+                onSelectToolbarColor={handleSelectToolbarColor}
+                onDeleteVisualTextBox={(annId) => {
+                  if (activeTextBox?.annotationId === annId) activeTextBox = null;
+                  if (selectedTextBoxId === annId) selectedTextBoxId = null;
+                  void handleDeleteAnnotation(annId);
+                }}
+              />
 
               {#if snipMode}
                 <div
@@ -4782,23 +3554,6 @@
     min-height: 0;
     overflow: hidden;
   }
-  .viewer-toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 10px;
-    background: var(--bg-panel);
-    border-bottom: 1px solid var(--border);
-  }
-  .group {
-    display: flex;
-    align-items: center;
-    gap: 3px;
-  }
-  .right-tools {
-    margin-left: auto;
-  }
   .v-icon-btn {
     position: relative;
     display: inline-flex;
@@ -4810,28 +3565,6 @@
     border-radius: 6px;
     font-weight: 600;
   }
-  .mini-count {
-    font-size: 9.5px;
-    margin-left: 3px;
-    opacity: 0.85;
-  }
-  button.active {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-  .page-input {
-    width: 48px;
-    height: 28px;
-    text-align: center;
-    padding: 2px 4px;
-  }
-  .pg-total {
-    font-size: 12px;
-    color: var(--text-muted);
-    margin-right: 2px;
-  }
-  .zoom-pct,
   .match-count {
     font-size: 11.5px;
     min-width: 36px;
@@ -4840,44 +3573,6 @@
   }
   .match-count.zero {
     color: var(--danger);
-  }
-  .view-popover-anchor {
-    position: relative;
-  }
-  .view-popover {
-    position: absolute;
-    right: 0;
-    top: 34px;
-    z-index: 30;
-    width: 240px;
-    padding: 10px;
-    border-radius: 8px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-  }
-  .vp-row {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .vp-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-muted);
-  }
-  .vp-seg {
-    display: flex;
-    gap: 4px;
-  }
-  .vp-seg button {
-    flex: 1;
-    font-size: 11px;
-    padding: 3px 6px;
-    border-radius: 5px;
   }
   .floating-find-bar {
     position: absolute;
@@ -4901,76 +3596,6 @@
     height: 26px;
     padding: 2px 7px;
     font-size: 12px;
-  }
-  .selection-popover {
-    position: absolute;
-    z-index: 28;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 8px;
-    border-radius: 8px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-  }
-  .sel-dot {
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    border: 1.5px solid rgba(0, 0, 0, 0.15);
-    padding: 0;
-    cursor: pointer;
-  }
-  .dot-yellow {
-    background: #facc15;
-  }
-  .dot-green {
-    background: #4ade80;
-  }
-  .dot-blue {
-    background: #60a5fa;
-  }
-  .dot-pink {
-    background: #f472b6;
-  }
-  .sel-sep {
-    width: 1px;
-    height: 16px;
-    background: var(--border);
-  }
-  .sel-action {
-    font-size: 11.5px;
-    padding: 2px 7px;
-    border-radius: 5px;
-    font-weight: 600;
-  }
-  .sel-action.accent {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-  .sel-note-box {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    width: 230px;
-  }
-  .sel-note-box textarea {
-    width: 100%;
-    font-size: 11.5px;
-    padding: 5px;
-    border-radius: 5px;
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
-    box-sizing: border-box;
-    font-family: inherit;
-  }
-  .sel-note-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 5px;
   }
   .viewer-body {
     flex: 1;
@@ -5096,53 +3721,6 @@
   .scroll-viewport.mode-night .page-slot {
     background: #1d2128;
   }
-  .pdf-page-surface {
-    position: relative;
-    width: 100%;
-    height: 100%;
-  }
-  .pdf-canvas {
-    display: block;
-    pointer-events: none;
-    -webkit-user-select: none;
-    user-select: none;
-  }
-  .linkLayer {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    z-index: 4;
-  }
-  .linkLayer :global(.pdf-link-hotspot) {
-    position: absolute;
-    pointer-events: auto;
-    border: none;
-    background: transparent;
-    padding: 0;
-    cursor: pointer;
-    border-radius: 2px;
-    transition: background 0.12s;
-  }
-  .linkLayer :global(.pdf-link-hotspot:hover) {
-    background: rgba(59, 130, 246, 0.16);
-    outline: 1px solid rgba(59, 130, 246, 0.45);
-  }
-  .scroll-viewport:global(.selecting-text) .linkLayer :global(.pdf-link-hotspot) {
-    pointer-events: none;
-  }
-  .djvu-rot-wrap {
-    position: relative;
-    width: 100%;
-    height: 100%;
-  }
-  .djvu-page-img {
-    width: 100%;
-    height: 100%;
-    display: block;
-    pointer-events: none;
-    -webkit-user-select: none;
-    user-select: none;
-  }
   .annotation-layer,
   .find-highlight-layer,
   .highlight-layer {
@@ -5195,6 +3773,11 @@
     color: var(--accent);
     max-width: calc(100% - 28px);
   }
+  .snip-banner-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
   .snip-banner-cancel {
     font-size: 11px;
     padding: 1px 7px;
@@ -5206,260 +3789,6 @@
     z-index: 8;
     cursor: crosshair;
     touch-action: none;
-  }
-  .ink-layer {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
-    z-index: 5;
-  }
-  .ink-capture-overlay {
-    position: absolute;
-    inset: 0;
-    z-index: 9;
-    cursor: crosshair;
-    touch-action: none;
-    user-select: none;
-    -webkit-user-select: none;
-  }
-  .ink-capture-overlay.touch-scroll {
-    touch-action: pan-x pan-y pinch-zoom;
-  }
-  .ink-capture-overlay.eraser-cursor {
-    cursor: cell;
-  }
-  .ink-capture-overlay.text-cursor {
-    cursor: text;
-  }
-  .text-create-drag-box {
-    position: absolute;
-    border: 1.5px dashed var(--accent);
-    background: rgba(59, 130, 246, 0.1);
-    border-radius: 4px;
-    pointer-events: none;
-  }
-  .visual-text-box {
-    position: absolute;
-    z-index: 11;
-    box-sizing: border-box;
-    border-radius: 5px;
-    border: 1px dashed transparent;
-    background: rgba(255, 255, 255, 0.76);
-    backdrop-filter: blur(1px);
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
-    display: flex;
-    flex-direction: column;
-    transition: border-color 0.12s, background 0.12s, box-shadow 0.12s;
-  }
-  .scroll-viewport.mode-sepia .visual-text-box {
-    background: rgba(247, 240, 224, 0.82);
-  }
-  .scroll-viewport.mode-night .visual-text-box {
-    background: rgba(26, 31, 40, 0.84);
-  }
-  .visual-text-box.pass-through {
-    pointer-events: none;
-  }
-  .visual-text-box:hover {
-    border-color: rgba(100, 116, 139, 0.55);
-  }
-  .visual-text-box.vtb-blue {
-    border-left: 2.5px solid #3b82f6;
-  }
-  .visual-text-box.vtb-yellow {
-    border-left: 2.5px solid #eab308;
-  }
-  .visual-text-box.vtb-green {
-    border-left: 2.5px solid #22c55e;
-  }
-  .visual-text-box.vtb-pink {
-    border-left: 2.5px solid #ec4899;
-  }
-  .visual-text-box.vtb-red {
-    border-left: 2.5px solid #dc2626;
-  }
-  .visual-text-box.vtb-ink {
-    border-left: 2.5px solid #475569;
-  }
-  .visual-text-box.selected {
-    z-index: 22;
-    border: 1.5px solid var(--accent);
-    background: rgba(255, 255, 255, 0.92);
-    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.18);
-  }
-  .scroll-viewport.mode-sepia .visual-text-box.selected {
-    background: rgba(248, 242, 228, 0.95);
-  }
-  .scroll-viewport.mode-night .visual-text-box.selected {
-    background: rgba(28, 33, 43, 0.95);
-  }
-  .vtb-content {
-    width: 100%;
-    height: 100%;
-    padding: 4px 6px;
-    box-sizing: border-box;
-    overflow-y: auto;
-    overflow-x: hidden;
-    overflow-wrap: anywhere;
-    cursor: grab;
-    touch-action: none;
-    color: var(--vtb-text-color);
-    font-family: var(--vtb-font-family);
-    font-size: var(--vtb-font-size);
-    line-height: 1.32;
-  }
-  .vtb-content:active {
-    cursor: grabbing;
-  }
-  .vtb-content :global(.math-md) {
-    font-family: inherit !important;
-    font-size: inherit !important;
-    line-height: inherit !important;
-    color: inherit !important;
-  }
-  .vtb-content :global(.math-md p) {
-    margin: 0 0 0.25em;
-  }
-  .vtb-content :global(.math-md p:last-child) {
-    margin-bottom: 0;
-  }
-  .vtb-textarea {
-    width: 100%;
-    height: 100%;
-    margin: 0;
-    padding: 4px 6px;
-    box-sizing: border-box;
-    border: none;
-    outline: none;
-    resize: none;
-    background: transparent;
-    color: var(--vtb-text-color);
-    font-family: var(--vtb-font-family);
-    font-size: var(--vtb-font-size);
-    line-height: 1.32;
-    overflow-y: auto;
-  }
-  .vtb-corner {
-    position: absolute;
-    width: 10px;
-    height: 10px;
-    box-sizing: border-box;
-    border-radius: 2px;
-    background: #ffffff;
-    border: 2px solid var(--accent);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-    z-index: 25;
-    touch-action: none;
-  }
-  .vtb-corner-nw {
-    top: -5px;
-    left: -5px;
-    cursor: nwse-resize;
-  }
-  .vtb-corner-ne {
-    top: -5px;
-    right: -5px;
-    cursor: nesw-resize;
-  }
-  .vtb-corner-sw {
-    bottom: -5px;
-    left: -5px;
-    cursor: nesw-resize;
-  }
-  .vtb-corner-se {
-    bottom: -5px;
-    right: -5px;
-    cursor: nwse-resize;
-  }
-  .vtb-mini-bar {
-    position: absolute;
-    bottom: calc(100% + 5px);
-    left: 0;
-    z-index: 26;
-    display: flex;
-    align-items: center;
-    gap: 3px;
-    padding: 3px 5px;
-    border-radius: 7px;
-    background: var(--bg-panel);
-    border: 1px solid var(--accent);
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.26);
-    white-space: nowrap;
-  }
-  .vtb-mini-bar.below {
-    bottom: auto;
-    top: calc(100% + 5px);
-  }
-  .vtb-mini-bar.align-right {
-    left: auto;
-    right: 0;
-  }
-  .vtb-move-grip {
-    cursor: grab;
-    padding: 0 3px;
-    font-size: 11px;
-    color: var(--text-muted);
-    user-select: none;
-    touch-action: none;
-  }
-  .vtb-move-grip:active {
-    cursor: grabbing;
-  }
-  .vtb-mini-select {
-    height: 21px;
-    padding: 0 3px;
-    font-size: 10.5px;
-    font-weight: 600;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
-  }
-  .vtb-size-select {
-    width: 42px;
-  }
-  .vtb-mini-btn {
-    height: 21px;
-    min-width: 21px;
-    padding: 0 4px;
-    font-size: 10.5px;
-    font-weight: 600;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .vtb-mini-btn.primary {
-    background: var(--accent);
-    color: #ffffff;
-    border-color: var(--accent);
-  }
-  .vtb-mini-btn.danger {
-    color: var(--danger);
-  }
-  .vtb-mini-colors {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 0 2px;
-  }
-  .vtb-color-dot {
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    border: 1.5px solid transparent;
-    padding: 0;
-    cursor: pointer;
-  }
-  .vtb-color-dot.active {
-    border-color: var(--text);
-    transform: scale(1.15);
   }
   .snip-drag-box {
     position: absolute;
@@ -5484,14 +3813,6 @@
     border: 1px solid var(--highlight-border);
     border-radius: 2px;
   }
-  .page-placeholder {
-    width: 100%;
-    height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: #94a3b8;
-  }
   .center-msg {
     padding: 40px;
     text-align: center;
@@ -5499,127 +3820,5 @@
   }
   .center-msg.error {
     color: var(--danger);
-  }
-  .link-preview-popover {
-    position: absolute;
-    z-index: 36;
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
-    overflow: hidden;
-    padding: 5px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    pointer-events: auto;
-  }
-  .lp-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-muted);
-    padding: 0 3px;
-  }
-  .lp-jump-btn {
-    border: none;
-    background: transparent;
-    color: var(--accent);
-    font-size: 11px;
-    font-weight: 600;
-    padding: 1px 4px;
-    cursor: pointer;
-  }
-  .lp-jump-btn:hover {
-    text-decoration: underline;
-  }
-  .lp-body {
-    overflow: hidden;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: #ffffff;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .lp-img-btn {
-    border: none;
-    background: transparent;
-    padding: 0;
-    margin: 0;
-    cursor: pointer;
-    display: block;
-    line-height: 0;
-  }
-  .lp-img {
-    display: block;
-    object-fit: cover;
-    object-position: top left;
-  }
-  .link-preview-popover.mode-sepia .lp-img {
-    filter: sepia(0.32) contrast(0.96) brightness(0.96);
-  }
-  .link-preview-popover.mode-night .lp-img {
-    filter: invert(0.9) hue-rotate(180deg) contrast(0.94);
-  }
-  .lp-loading {
-    font-size: 11px;
-    color: #64748b;
-  }
-  .lp-library-bridge {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 4px 5px 2px;
-    border-top: 1px solid var(--border);
-    background: var(--bg-panel);
-  }
-  .lp-lib-info {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    flex: 1;
-  }
-  .lp-lib-badge {
-    font-size: 10px;
-    font-weight: 700;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--book-soft);
-    color: var(--book);
-    border: 1px solid var(--book-border);
-    flex-shrink: 0;
-  }
-  .vp-icon-btn,
-  .snip-banner-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .lp-lib-title {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .lp-lib-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-  .lp-lib-btn {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: 5px;
-    cursor: pointer;
   }
 </style>

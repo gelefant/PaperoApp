@@ -1,7 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { clampPaneWidth } from './layoutState.svelte';
-import { createCloneTab, createViewerTabsState } from './viewerTabsState.svelte';
+import {
+  createCloneTab,
+  createViewerTabsState,
+  type StorageLike,
+} from './viewerTabsState.svelte';
 import type { ViewerTab } from './types';
+
+function createMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem(key) {
+      return map.get(key) ?? null;
+    },
+    setItem(key, value) {
+      map.set(key, value);
+    },
+  };
+}
 
 describe('layoutState & viewerTabsState helpers', () => {
   it('clamps resizable pane widths within ergonomic bounds', () => {
@@ -35,7 +51,7 @@ describe('layoutState & viewerTabsState helpers', () => {
   });
 
   it('closeFocusedTab closes the split pane tab when focused, otherwise the primary tab', () => {
-    const state = createViewerTabsState();
+    const state = createViewerTabsState({ persist: false });
     expect(state.closeFocusedTab()).toBe(false);
 
     state.openInPrimary({ fileId: 10, title: 'Paper A', format: 'pdf' });
@@ -54,5 +70,66 @@ describe('layoutState & viewerTabsState helpers', () => {
     expect(state.closeFocusedTab()).toBe(true);
     expect(state.tabs).toHaveLength(0);
     expect(state.activeTabId).toBeNull();
+  });
+
+  it('persists and restores open tabs, active tab, split view, and live page positions across restarts', () => {
+    const storage = createMemoryStorage();
+    const s1 = createViewerTabsState({ persist: true, storage });
+    s1.openInPrimary({ fileId: 101, documentId: 1, title: 'Rudin', format: 'pdf', pageOrd: 5 });
+    s1.openInSplit({ fileId: 202, documentId: 2, title: 'Hatcher', format: 'djvu', pageOrd: 12 });
+    const primaryId = s1.activeTabId!;
+    const splitId = s1.splitTabId!;
+    s1.recordTabPage(primaryId, 47);
+    s1.recordTabPage(splitId, 88);
+
+    // Simulate cold restart with the same storage
+    const s2 = createViewerTabsState({ persist: true, storage });
+    expect(s2.tabs).toHaveLength(2);
+    expect(s2.activeTabId).toBe(primaryId);
+    expect(s2.splitTabId).toBe(splitId);
+    expect(s2.focusedPane).toBe('split');
+    expect(s2.tabs.find((t) => t.tabId === primaryId)?.targetPage).toBe(47);
+    expect(s2.tabs.find((t) => t.tabId === splitId)?.targetPage).toBe(88);
+
+    // Reconciling with catalog prunes missing files and updates renamed titles
+    s2.reconcileWithCatalog([{ file_id: 101, document_id: 1, title: 'Rudin (3rd ed.)', format: 'pdf' }]);
+    expect(s2.tabs).toHaveLength(1);
+    expect(s2.tabs[0].title).toBe('Rudin (3rd ed.)');
+    expect(s2.splitTabId).toBeNull();
+  });
+
+  it('supports saving, renaming, updating, loading, and deleting named reading sessions', () => {
+    const storage = createMemoryStorage();
+    const state = createViewerTabsState({ persist: true, storage });
+    state.openInPrimary({ fileId: 10, title: 'Serre FAC', format: 'pdf', pageOrd: 14 });
+    state.openInSplit({ fileId: 20, title: 'Grothendieck Tohoku', format: 'pdf', pageOrd: 33 });
+
+    const saved = state.saveCurrentSession('Sheaf Cohomology');
+    expect(saved).not.toBeNull();
+    expect(state.savedSessions).toHaveLength(1);
+    expect(state.savedSessions[0].tabs).toHaveLength(2);
+    expect(state.savedSessions[0].splitTabId).toBe(state.splitTabId);
+
+    expect(state.renameSavedSession(saved!.id, 'Sheaves & Tohoku')).toBe(true);
+    expect(state.savedSessions[0].name).toBe('Sheaves & Tohoku');
+
+    state.closeAllTabs();
+    expect(state.tabs).toHaveLength(0);
+
+    // Reload session filtering against valid files (simulate file 20 removed)
+    const report = state.loadSavedSession(saved!.id, new Set([10]));
+    expect(report).toEqual({ loaded: 1, skipped: 1 });
+    expect(state.tabs).toHaveLength(1);
+    expect(state.tabs[0].fileId).toBe(10);
+    expect(state.tabs[0].targetPage).toBe(14);
+    expect(state.splitTabId).toBeNull();
+
+    // Verify saved sessions survive restart
+    const restarted = createViewerTabsState({ persist: true, storage });
+    expect(restarted.savedSessions).toHaveLength(1);
+    expect(restarted.savedSessions[0].name).toBe('Sheaves & Tohoku');
+
+    expect(restarted.deleteSavedSession(saved!.id)).toBe(true);
+    expect(restarted.savedSessions).toHaveLength(0);
   });
 });

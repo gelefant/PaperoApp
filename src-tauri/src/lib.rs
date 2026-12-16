@@ -53,10 +53,10 @@ fn report_fatal_startup_error(context: &str, detail: &str) -> ! {
     #[cfg(target_os = "windows")]
     {
         let dialog_msg = format!(
-            "{context}:\n\n{detail}\n\nDettagli salvati in:\n{}",
+            "{context}:\n\n{detail}\n\nDetails saved to:\n{}",
             crash_path.display()
         );
-        show_windows_error_dialog("Papero — Errore di avvio", &dialog_msg);
+        show_windows_error_dialog("Papero — Startup Error", &dialog_msg);
     }
 
     std::process::exit(1);
@@ -285,7 +285,7 @@ pub fn run() {
     let app_state = match AppState::initialize() {
         Ok(state) => Arc::new(state),
         Err(err) => {
-            report_fatal_startup_error("Impossibile inizializzare lo stato di Papero", &err.to_string())
+            report_fatal_startup_error("Failed to initialize Papero state", &err.to_string())
         }
     };
     let protocol_state = Arc::clone(&app_state);
@@ -394,6 +394,8 @@ pub fn run() {
             commands::list_collections_cmd,
             commands::get_collection_citation_graph_cmd,
             commands::get_catalog_citation_graph_cmd,
+            commands::compute_citation_graph_layout_cmd,
+            commands::export_citation_graph_file_cmd,
             commands::create_collection_cmd,
             commands::rename_collection_cmd,
             commands::delete_collection_cmd,
@@ -455,6 +457,6 @@ pub fn run() {
         .run(tauri::generate_context!());
 
     if let Err(err) = result {
-        report_fatal_startup_error("Errore durante l'avvio della finestra di Papero", &err.to_string());
+        report_fatal_startup_error("Failed to launch Papero window", &err.to_string());
     }
 }

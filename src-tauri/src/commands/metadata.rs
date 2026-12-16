@@ -679,7 +679,7 @@ pub async fn apply_smart_paste_cmd(
     let parsed = parse_smart_paste(&raw_input);
     match parsed {
         SmartPasteResult::Empty => {
-            Err("Nessun DOI, arXiv, MR, zbMATH, ISBN o voce BibTeX riconosciuto.".to_string())
+            Err("No DOI, arXiv, MR, zbMATH, ISBN, or BibTeX entry recognized.".to_string())
         }
         SmartPasteResult::Bibtex { records } => {
             let db = Arc::clone(&state.db);
@@ -695,7 +695,7 @@ pub async fn apply_smart_paste_cmd(
             state.schedule_bibtex_auto_sync();
             Ok(SmartPasteApplyResult {
                 kind: "bibtex".to_string(),
-                summary: "BibTeX importato e applicato.".to_string(),
+                summary: "BibTeX imported and applied.".to_string(),
                 outcome: None,
                 metadata,
             })
